@@ -1,0 +1,121 @@
+# Requirements
+
+What the local Docker GitHub runner must do, and the limits it works within.
+For how it is built, see [architecture.md](architecture.md). For setup, see the
+[README](../README.md).
+
+Requirement IDs (`R-…`) are stable, so tests, code reviews and later changes can
+refer to them.
+
+## 1. Purpose
+
+Run GitHub Actions jobs from the owner's **private** repositories on a local
+machine with Docker Desktop, instead of on GitHub-hosted runners. Jobs opt in
+with a label. Everything else keeps running on GitHub. Public repositories must
+never be able to run code on the machine.
+
+### Users
+
+| Who | Needs |
+|---|---|
+| **Repo owner** (one person, or an org's admins) | Cheaper or faster CI for private repos, using the local machine. |
+| **Dashboard owner** | Sees what is running, stops runaway jobs, manages who can use the dashboard. |
+| **Dashboard user** | Sees what is running and stops runaway jobs. |
+
+## 2. Functional requirements
+
+### Running jobs
+
+| ID | Requirement |
+|---|---|
+| R-RUN-1 | Serve queued jobs from every **private** repo of each owner (user or org) that has a token in `secrets/tokens/<owner>.txt`. |
+| R-RUN-2 | Pick up a job only if its `runs-on` labels include the required label (`local-docker` by default) **and** all its labels are among the runner's labels. Jobs labelled only `self-hosted`, or with GitHub-hosted labels, are left alone. |
+| R-RUN-3 | Give each job its own short-lived runner container, registered with a **just-in-time (JIT)** configuration to **one repository**. It runs one job and is then removed. |
+| R-RUN-4 | Never let a runner container see the GitHub token. Runner containers receive only the one-time JIT configuration, and the entrypoint removes it from the environment before job steps run. |
+| R-RUN-5 | Limit concurrent runner containers to `MAX_RUNNERS` across all repos. Jobs beyond that wait locally ("waiting for free slot"). |
+| R-RUN-6 | Let jobs use Docker (`docker build`, `docker run`, buildx, compose) through the host Docker socket. |
+| R-RUN-7 | Clean up: remove finished runner containers and their registrations. Remove runners that sat idle for `IDLE_TIMEOUT_SECONDS`, and registrations whose container is gone. |
+| R-RUN-8 | Optional per-runner memory and CPU limits (`RUNNER_MEMORY`, `RUNNER_CPUS`). |
+
+### Private-only protection
+
+| ID | Requirement |
+|---|---|
+| R-PRIV-1 | A repo counts as private only if GitHub reports **both** `private == true` **and** `visibility == "private"`. Anything else (public, internal, missing fields, wrong types, errors) counts as **not** private (fail closed). |
+| R-PRIV-2 | Before registering every runner, re-check the repo's visibility live, bypassing caches. If it isn't private, or the check fails, start no runner and log a security event. |
+| R-PRIV-3 | Register runners at **repository** level only, never organization level, so GitHub can't route another repo's job to them. |
+| R-PRIV-4 | A watchdog re-checks every repo that has a live runner every `WATCHDOG_SECONDS`. If the repo stops being private, is deleted or transferred, or can't be verified for `WATCHDOG_FAIL_CLOSED_SECONDS`, kill its runners and delete their registrations. |
+| R-PRIV-5 | If the watchdog thread dies, kill all runners and exit (fail closed). |
+| R-PRIV-6 | Self-test the private-only rule at startup, and refuse to start if it fails. |
+
+### Polling and GitHub API use
+
+| ID | Requirement |
+|---|---|
+| R-POLL-1 | Use only outgoing HTTPS calls to GitHub. Accept no incoming connections from GitHub (no webhooks). |
+| R-POLL-2 | Make one "list runs" request per repo per poll, inspecting jobs of unfinished runs only. |
+| R-POLL-3 | Poll adaptively. Repos with unfinished runs, or with activity or a push within `HOT_HOLD_SECONDS`, are polled every `POLL_SECONDS`. Quiet repos are polled every `IDLE_POLL_SECONDS`. |
+| R-POLL-4 | Use conditional requests (ETags) so unchanged answers (HTTP 304) don't use rate limit. Back off per token when rate-limited. |
+| R-POLL-5 | Re-list each owner's repos every `REPO_REFRESH_SECONDS`. If listing fails, keep the previous list. |
+
+### Dashboard: monitoring and actions
+
+| ID | Requirement |
+|---|---|
+| R-DASH-1 | Serve a web dashboard from the dispatcher. It shows active jobs by owner and project (with status, branch, runner and elapsed time), runner slot use, the local queue, API budget per token, runner containers, recently finished local jobs and security events. |
+| R-DASH-2 | Reuse the dispatcher's polling data. The dashboard makes no extra GitHub calls, except one lookup per finished local job. |
+| R-DASH-3 | **Force kill:** stop a running local runner container immediately, after a warning that explains GitHub will mark the job failed. Only containers this dispatcher started can be killed. Record each kill, with the user who did it, as a security event. |
+
+### Dashboard: sign-in and accounts
+
+| ID | Requirement |
+|---|---|
+| R-AUTH-1 | Every page and API needs a sign-in, except `/healthz` (Docker health check) and the sign-in page itself. |
+| R-AUTH-2 | Sign in with a username and password. Users who turned on two-factor sign-in also need a 6-digit **TOTP** code (RFC 6238, works with standard authenticator apps). |
+| R-AUTH-3 | Sign-in is **stateless**: the server issues a signed **JWT** (HS256) and keeps no session list. Tokens expire after `DASHBOARD_TOKEN_HOURS` and survive dispatcher restarts. |
+| R-AUTH-4 | Changing or resetting a user's password, or removing the user, must invalidate all of that user's existing tokens immediately. |
+| R-AUTH-5 | **Default owner:** when there are no users, create an owner (`admin` / `admin` by default, configurable) on first start. |
+| R-AUTH-6 | **Every first password is temporary.** New users (seeded, added by an owner, or added with the command) and reset users must choose their own password at the next sign-in. Until they do, the server allows only changing the password and signing out. |
+| R-AUTH-7 | Two roles. **Owner:** everything a user can do, plus add users, change roles, reset passwords, turn off a user's two-factor sign-in, and remove users. **User:** dashboard and force kill, plus their own account. |
+| R-AUTH-8 | At least one owner must always exist. Owners can't remove themselves. |
+| R-AUTH-9 | Owners add and reset users in the dashboard. The server generates a random temporary password and shows it to the owner once. |
+| R-AUTH-10 | Every user can change their own password (needs the current one) and turn their own two-factor sign-in on (needs password + a code from the new secret) or off (needs password + a current code). |
+| R-AUTH-11 | Lockout: after 5 failed attempts for a username within 15 minutes, refuse that username for the rest of the 15 minutes. Unknown usernames share one counter. Failed re-checks of a user's own password count too. |
+| R-AUTH-12 | Error messages must not reveal whether the username, password or code was wrong. |
+| R-AUTH-13 | Command-line user management for recovery: `add-user`, `remove-user`, `set-role`, `enable-totp`, `disable-totp`, `list-users`. |
+
+## 3. Security requirements
+
+| ID | Requirement |
+|---|---|
+| R-SEC-1 | Store passwords only as salted **scrypt** hashes. Never store or log a password. |
+| R-SEC-2 | Keep user data and the token signing key in `secrets/dashboard/`, which git ignores. |
+| R-SEC-3 | Put the sign-in token in a cookie with `HttpOnly`, `SameSite=Strict` and `Path=/`, plus `Secure` when `DASHBOARD_COOKIE_SECURE=true` (HTTPS proxy). |
+| R-SEC-4 | Accept only HS256 tokens signed with the server key, with an expiry and the expected purpose (`use`). Reject `alg: none` and any other algorithm. |
+| R-SEC-5 | Every state-changing request needs a CSRF token derived from the sign-in token, plus a same-origin check. Reject requests whose `Host` header isn't an allowed host (blocks DNS rebinding). |
+| R-SEC-6 | Each TOTP code (time step) is accepted at most once per user. |
+| R-SEC-7 | Send restrictive response headers on all pages: CSP (`default-src 'none'`, `frame-ancestors 'none'`, `form-action 'self'`), `X-Frame-Options: DENY`, `nosniff`, `no-store`, `Referrer-Policy: same-origin`. |
+| R-SEC-8 | Publish the dashboard on `127.0.0.1` only. |
+| R-SEC-9 | Record security-relevant actions (refused or killed runners, force kills, user and two-factor changes) as dashboard security events and in the logs. |
+
+## 4. Non-functional requirements
+
+| ID | Requirement |
+|---|---|
+| R-NF-1 | **Platform:** Docker Desktop (Windows, macOS or Linux), run with `docker compose`. |
+| R-NF-2 | **Few dependencies:** the dispatcher uses Python's standard library plus `requests` and `docker`. Sign-in (scrypt, HMAC, TOTP, JWT) adds no dependencies. |
+| R-NF-3 | **Tests:** unit tests run with no network and no Docker daemon (GitHub and Docker are faked), and CI runs them on every push and pull request. |
+| R-NF-4 | **Resilience:** a failed cycle or API error is logged and retried on the next cycle. User changes need no restart. |
+| R-NF-5 | **Low API cost:** polling cost scales with the number of active repos, not total repos (R-POLL-2 to R-POLL-4). |
+
+## 5. Out of scope and known limits
+
+- **Repos where the owner is only a collaborator:** they can't register runners there, so these repos aren't served.
+- **Public repositories:** never served, by design.
+- **Webhooks:** not used, so a job in a quiet repo can wait up to `IDLE_POLL_SECONDS` for a runner.
+- **Containers a job starts itself** (`docker run -d`, compose) aren't killed by force kill or the watchdog.
+- **Job-level `container:` / `services:`** may not work with the host-socket approach.
+- **Signing out** removes the token only in that browser. A copied token stays valid until it expires. Deleting `jwt.key` and restarting ends everyone's sign-ins.
+- **Single instance only:** sign-in lockout and TOTP replay counters are in memory, and the users file is local.
+- **TOTP setup** shows a setup key and an `otpauth://` link, not a QR code.
+- **Plain HTTP:** the dashboard serves only HTTP. For remote access, put an HTTPS proxy in front.

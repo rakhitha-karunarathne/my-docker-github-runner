@@ -1,0 +1,339 @@
+# Architecture
+
+How the local Docker GitHub runner is built. For what it must do, see
+[requirements.md](requirements.md) (the `R-…` IDs below refer to it). For
+setup, see the [README](../README.md).
+
+## 1. Overview
+
+Two kinds of containers run on the host's Docker Desktop:
+
+- **dispatcher:** always on. A single Python process that polls GitHub, starts
+  runners, guards the private-only rule and serves the dashboard.
+- **gh-runner:** one per job, short-lived. GitHub's official runner image,
+  registered just in time to one private repo. It runs one job and exits.
+
+```mermaid
+flowchart LR
+  subgraph GitHub
+    API[(REST API)]
+    Actions[Actions job queue]
+  end
+
+  subgraph Host["Host: Docker Desktop"]
+    subgraph Disp["dispatcher container"]
+      Main[main loop<br/>poll + spawn + reap]
+      WD[watchdog thread]
+      Web[dashboard HTTP server<br/>thread pool]
+    end
+    R1[gh-runner<br/>job A]
+    R2[gh-runner<br/>job B]
+    Sock[/var/run/docker.sock/]
+    Tok[(secrets/tokens/*.txt<br/>read-only)]
+    Dash[(secrets/dashboard/<br/>users.txt, jwt.key)]
+  end
+
+  Browser[Browser<br/>127.0.0.1:8080] --> Web
+  Main -- HTTPS, outgoing only --> API
+  WD -- HTTPS --> API
+  Main -- start / kill --> Sock
+  WD -- kill --> Sock
+  Web -- force kill --> Sock
+  Sock --- R1 & R2
+  R1 & R2 -- long poll --> Actions
+  Main --- Tok
+  Web --- Dash
+```
+
+Nothing listens for GitHub: the dispatcher only makes outgoing calls (R-POLL-1).
+The dashboard port is published on `127.0.0.1` only (R-SEC-8).
+
+## 2. Repository layout
+
+| Path | What it is |
+|---|---|
+| `dispatcher/dispatcher.py` | The whole dispatcher: GitHub client, dispatch loop, watchdog, dashboard server, sign-in, user commands. |
+| `dispatcher/web/index.html` | The dashboard: one static page with inline CSS and JS that polls `/api/status`. |
+| `dispatcher/web/login.html` | The sign-in page; the server fills in its message. |
+| `dispatcher/tests/test_dispatcher.py` | Unit tests; GitHub and Docker are faked. |
+| `runner/Dockerfile`, `runner/entrypoint.sh` | The runner image: `actions-runner` plus docker compose; the entrypoint starts `run.sh --jitconfig`. |
+| `docker-compose.yml` | The dispatcher service and the build-only runner image. |
+| `secrets/tokens/<owner>.txt` | Fine-grained GitHub tokens, one per owner (git-ignored). |
+| `secrets/dashboard/` | `users.txt` and `jwt.key` (git-ignored, created at runtime). |
+
+## 3. Dispatcher process
+
+One process with three kinds of threads:
+
+| Thread | Does | Cadence |
+|---|---|---|
+| Main loop (`Dispatcher.cycle`) | refresh repo list → reap → poll due repos → spawn runners → track finished jobs → build dashboard snapshot | every `POLL_SECONDS` |
+| Watchdog (`watchdog`) | re-checks visibility of repos with live runners; kills runners on failure | every `WATCHDOG_SECONDS` |
+| Dashboard (`ThreadingHTTPServer`) | serves pages and the JSON API; one thread per request | on request |
+
+Each thread has its own `GitHub` clients and Docker client; they share no HTTP
+sessions. They exchange data through a few thread-safe hand-offs:
+
+- `Dispatcher.snapshot`: the main loop builds a new dict each cycle and swaps it
+  in; the dashboard only reads it.
+- `EVENTS`: a bounded deque of security events (`appendleft` is thread-safe).
+- `Dispatcher.pending_deletes`: the dashboard queues the runner registrations
+  of force-killed containers; the main loop deletes them on GitHub.
+
+If the watchdog thread dies, the main loop kills every runner and exits with
+code 3 (R-PRIV-5).
+
+### 3.1 Startup
+
+1. Run the private-only rule self-test, and exit if it fails (R-PRIV-6).
+2. Load tokens from `TOKENS_DIR`; exit if there are none.
+3. Check the runner image exists, and check each token authenticates.
+4. Start the watchdog thread.
+5. Start the dashboard: load or create `jwt.key`, and seed the default owner if
+   there are no users (R-AUTH-5).
+6. Enter the main loop.
+
+### 3.2 Dispatching a job
+
+```mermaid
+sequenceDiagram
+  participant M as Main loop
+  participant G as GitHub API
+  participant D as Docker
+  participant R as gh-runner
+
+  M->>G: GET /repos/{r}/actions/runs?per_page=50 (ETag)
+  G-->>M: 304 or runs
+  M->>G: GET .../runs/{id}/jobs (unfinished runs only, ETag)
+  Note over M: jobs whose labels include local-docker<br/>and fit the runner labels (R-RUN-2)
+  M->>G: GET /repos/{r}/actions/runners
+  Note over M: delete orphan registrations, count idle runners,<br/>need = min(queued − idle, MAX_RUNNERS − active)
+  M->>G: GET /repos/{r} (no-cache): live visibility check (R-PRIV-2)
+  alt not private or error
+    M-->>M: refuse, log a security event, drop the repo
+  else private
+    M->>G: POST .../runners/generate-jitconfig (repo level, R-PRIV-3)
+    G-->>M: runner id + encoded JIT config
+    M->>D: run gh-runner, env JIT_CONFIG, labels, docker.sock
+    D->>R: start
+    R->>G: take the one job, run it, exit (ephemeral)
+  end
+  M->>D: reap: remove exited containers
+  M->>G: DELETE runner registration
+```
+
+- **Runner names** are `ldr-<repo>-<random>`. Containers carry labels
+  `gh-dispatcher=<prefix>`, plus the owner, repo, runner id and creation time.
+  Everything the dispatcher manages is found by these labels.
+- **The token** stays in the dispatcher. The runner gets only `JIT_CONFIG`, which
+  `entrypoint.sh` unsets before `exec run.sh` (R-RUN-4).
+- **Docker access:** the runner mounts the host socket and gets the socket's
+  group id, which the dispatcher reads at startup (R-RUN-6).
+- **Reap** (each cycle): it removes exited, dead and stuck "created" containers
+  and deletes their registrations. It removes runners still idle after
+  `IDLE_TIMEOUT_SECONDS`, and processes `pending_deletes` (R-RUN-7).
+
+### 3.3 Polling and API budget
+
+- **One "list runs" request per repo per poll.** Job lists are fetched only for
+  runs that aren't `completed` (R-POLL-2).
+- **ETags:** the `GitHub` client caches ETags and bodies per URL. 304 answers
+  don't count against the rate limit (R-POLL-4).
+- **Hot and idle repos:** a repo is hot while it has unfinished runs or jobs,
+  and for `HOT_HOLD_SECONDS` after its last activity or push. Hot repos are due
+  every `POLL_SECONDS`; idle ones every `IDLE_POLL_SECONDS` (R-POLL-3).
+- **Rate limits:** a 403 or 429 with `retry-after` or `remaining: 0` blocks that
+  token's client until reset. The cycle skips the rest of that owner's repos.
+
+### 3.4 Watchdog
+
+Every `WATCHDOG_SECONDS` the watchdog:
+
+1. Lists live runner containers and groups them by repo.
+2. Checks each repo with a conditional `GET /repos/{r}`. GitHub evaluates the
+   ETag against the live repo, and a 304 costs no rate limit.
+3. Decides with `watchdog_verdict`:
+   - Private: keep its runners.
+   - Not private, 404 or 410: kill them.
+   - Errors: keep them for up to `WATCHDOG_FAIL_CLOSED_SECONDS`, then kill them.
+
+   Killing a repo's runners also deletes their registrations and logs a critical
+   security event (R-PRIV-4).
+
+## 4. Dashboard
+
+### 4.1 Endpoints
+
+| Method | Path | Sign-in | Notes |
+|---|---|---|---|
+| GET | `/healthz` | no | 200 if the watchdog is alive and the snapshot is fresh; used by the compose health check |
+| GET | `/login` | no | sign-in page; redirects to `/` if already signed in |
+| POST | `/login` | no | form post; sets the token cookie and redirects (303) |
+| GET | `/`, `/index.html` | yes | dashboard page; redirects to `/login` if signed out |
+| GET | `/api/status` | yes | snapshot + `user`, `role`, `totp`, `must_change_password`, `csrf`; only the account fields while a password change is pending |
+| GET | `/api/users` | owner | list of users (no hashes or secrets) |
+| POST | `/logout` | yes | clears the cookie |
+| POST | `/api/password` | yes | `{current, new}`; reissues this browser's token |
+| POST | `/api/totp/start` | yes | returns a setup key, an `otpauth://` link and a signed setup token |
+| POST | `/api/totp/enable` | yes | `{password, code, setup}` |
+| POST | `/api/totp/disable` | yes | `{password, code}` |
+| POST | `/api/users` | owner | `{action: add\|reset\|role\|totp_off\|remove, user, role}` |
+| POST | `/api/kill` | yes | `{container}`, force-kill one runner |
+
+Every request first passes a **Host allow-list** check (localhost and
+`DASHBOARD_ALLOWED_HOSTS`). Every POST also passes an **Origin** check. Signed-in
+POSTs need the **CSRF token** in `X-CSRF-Token`, and JSON POSTs need
+`Content-Type: application/json` and a body of at most 4 KiB (R-SEC-5).
+
+### 4.2 Sign-in and tokens
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant S as Dashboard server
+  participant F as users.txt
+
+  B->>S: POST /login (username, password, code)
+  S->>F: load users
+  Note over S: lockout check → scrypt verify (a dummy hash for unknown names)<br/>→ TOTP code, if the user has TOTP, unused step
+  S-->>B: 303 / + Set-Cookie: ldr_token=JWT (HttpOnly, SameSite=Strict)
+  B->>S: GET /api/status (cookie)
+  S->>F: load users
+  Note over S: verify the JWT signature, alg, use and exp →<br/>user exists → pwv matches the current hash
+  S-->>B: snapshot + csrf + role + must_change_password
+  B->>S: POST /api/kill (cookie + X-CSRF-Token)
+```
+
+**Token format:** a JWT with header `{"alg":"HS256","typ":"JWT"}` and these claims:
+
+| Claim | Meaning |
+|---|---|
+| `use` | `login` (a TOTP setup token has `totp-setup`, so neither can stand in for the other) |
+| `sub` | username |
+| `pwv` | first 16 hex characters of SHA-256 over the user's stored password hash |
+| `iat`, `exp` | issued and expiry time; lifetime `DASHBOARD_TOKEN_HOURS` |
+| `jti` | random id; the CSRF token is `HMAC(key, "csrf:" + jti)` |
+
+**Revocation without sessions (R-AUTH-4):** every request re-reads `users.txt`.
+A token is valid only while its user exists and `pwv` matches the current
+password hash. So a password change or reset (here or with the commands) or a
+removal ends that user's tokens at once. Roles and the "must change password"
+flag are also read from the file on each request, so they apply at once too.
+After a user changes their own password, the server issues that browser a new
+token.
+
+**Signing key:** 32 random bytes in `secrets/dashboard/jwt.key`, created on
+first start. If it can't be saved, an in-memory key is used and everyone is
+signed out on restart. Deleting it signs everyone out.
+
+**In-memory state (`LoginGuard`):** failed-attempt timestamps per username,
+with one shared bucket for unknown names (R-AUTH-11), and the last TOTP step
+used per user (R-SEC-6). This is the only sign-in state held on the server; it
+resets on restart.
+
+**Two-factor setup is stateless as well.** `/api/totp/start` returns the secret
+inside a 10-minute signed `totp-setup` token. The user's secret is written to
+`users.txt` only when `/api/totp/enable` receives that token back with a valid
+code and the password.
+
+### 4.3 Forced password change
+
+Users with `must_change` (the seeded owner, new or reset users, and passwords
+set with the command) can call only `/api/status` (account fields only),
+`/api/password` and `/logout`. Everything else returns 403. The page opens a
+change-password dialog that can't be dismissed (R-AUTH-6).
+
+### 4.4 User management
+
+All changes go through `update_users(change)`, which holds `USERS_LOCK`, loads
+the file, applies the change and writes it back atomically (temp file +
+`os.replace`, mode 600). The owner check and the last-owner rules run inside
+that lock, against the file's current contents (R-AUTH-7, R-AUTH-8). If the
+file can't be written (for example a read-only mount), the change fails with a
+message that points to the commands.
+
+### 4.5 Front end
+
+`index.html` is a single page with no framework or external assets; the CSP
+allows `'self'` only. It polls `/api/status` every 3 s and renders the
+snapshot. It holds the CSRF token in memory and sends it on POSTs. On a 401 it
+goes to `/login?e=expired`. Account actions are `<dialog>` elements: change
+password, two-factor and users (owners only). The page can't read the token
+cookie.
+
+## 5. Data and storage
+
+| Data | Where | Notes |
+|---|---|---|
+| GitHub tokens | `secrets/tokens/<owner>.txt`, mounted read-only | Never passed to runners. |
+| Users | `secrets/dashboard/users.txt`, mounted read-write | `name:scrypt$N$r$p$salt$hash[:totp=BASE32][:role=owner][:change=1]`, one line per user. scrypt N=2^14, r=8, p=1, a 16-byte salt, a 32-byte key. |
+| Token signing key | `secrets/dashboard/jwt.key` | Base64 of 32 random bytes. |
+| Repo list, job state, ETag cache, recent jobs | dispatcher memory | Rebuilt after a restart. |
+| Security events | memory, the last 50 | Also written to the dispatcher log. |
+
+Runner containers keep no state; each is removed after its job.
+
+## 6. Security model
+
+| Threat | Mitigation |
+|---|---|
+| Public repo runs code on the host | Private-only listing, a live re-check before each runner, repo-level JIT registration, the watchdog, and a fail-closed self-test (R-PRIV-1 to R-PRIV-6). |
+| Job steals the GitHub token | The token stays in the dispatcher; the runner gets a single-use JIT config, removed from its environment. |
+| Malicious website in the user's browser | Host allow-list (DNS rebinding), Origin check, `SameSite=Strict` cookie, CSRF token, no CORS headers, `frame-ancestors 'none'`. |
+| Password guessing | scrypt hashing, lockout per username, the same error for every failure, optional TOTP. |
+| Token forgery or confusion | HS256 only, a fixed header, the `use` claim, expiry, a password-version binding. |
+| Stolen token | Tokens expire; a password change or reset revokes all of a user's tokens; deleting `jwt.key` revokes all tokens. |
+| Default credentials | The seeded owner must change the password before anything else works; the dashboard listens on `127.0.0.1` only. |
+
+**Trust boundary:** runner containers get the host Docker socket, which is
+root-equivalent on the Docker Desktop VM. Only trusted private code should run;
+the private-only rule exists to keep it that way.
+
+## 7. Configuration
+
+All settings come from environment variables (see `.env.example`):
+
+- **Runners:** `RUNNER_LABELS`, `REQUIRED_LABEL`, `MAX_RUNNERS`, `RUNNER_IMAGE`,
+  `RUNNER_NAME_PREFIX`, `RUNNER_MEMORY`, `RUNNER_CPUS`, `IDLE_TIMEOUT_SECONDS`.
+- **Polling:** `POLL_SECONDS`, `IDLE_POLL_SECONDS`, `HOT_HOLD_SECONDS`,
+  `REPO_REFRESH_SECONDS`.
+- **Watchdog:** `WATCHDOG_SECONDS`, `WATCHDOG_FAIL_CLOSED_SECONDS`.
+- **Dashboard:** `DASHBOARD_PORT`, `DASHBOARD_ALLOWED_HOSTS`,
+  `DASHBOARD_TOKEN_HOURS`, `DASHBOARD_COOKIE_SECURE`, `DASHBOARD_DEFAULT_OWNER`,
+  `DASHBOARD_DEFAULT_PASSWORD`, `DASHBOARD_USERS_FILE`, `DASHBOARD_JWT_KEY_FILE`.
+
+## 8. Testing
+
+`dispatcher/tests/test_dispatcher.py` uses `unittest` with fake GitHub and
+Docker objects, so it needs no network or daemon (R-NF-3). It covers:
+
+- the private-only rule, the label filter, watchdog verdicts and fail-closed
+  timing
+- dispatch: capacity, idle runners, orphan registrations, and the
+  refuse-before-register path
+- adaptive polling and finished-job tracking
+- force kill
+- sign-in pieces: scrypt, RFC 6238 TOTP test vectors, JWT tampering,
+  `alg: none` and HS512 rejection, expiry and `use`, revocation by
+  password version, CSRF per token, key-file handling
+- lockout, TOTP replay, the default owner seed, user management guards and the
+  commands
+- end-to-end HTTP through a real `ThreadingHTTPServer`: redirects, cookie
+  flags, Host and Origin checks, the forced password change, owner-only APIs,
+  two-factor setup and force kill
+
+CI (`.github/workflows/tests.yml`) runs the suite on GitHub-hosted runners for
+every push to `main` and every pull request.
+
+## 9. Design decisions
+
+| Decision | Why | Trade-off |
+|---|---|---|
+| Polling, not webhooks | No inbound port or tunnel to the PC | Up to `IDLE_POLL_SECONDS` delay for quiet repos |
+| JIT, per-repo, ephemeral runners | One job per clean container; no long-lived registration; the token never reaches the job | A container start per job |
+| Host Docker socket | Jobs can build and run images with no nested Docker | Root-equivalent on the VM; limited to private repos |
+| Single Python file, stdlib HTTP server | Small, easy to audit, few dependencies | Not built for many dashboard users or high load |
+| Stateless JWT sign-in | No session store; survives restarts | Signing out doesn't revoke a copied token before it expires |
+| `pwv` claim + re-reading `users.txt` | Immediate revocation on password changes and removals without sessions | One small file read per request |
+| Users in a flat file | Easy to back up and recover with commands; no database | One dispatcher instance only |
+| Default `admin`/`admin` owner with a forced change | Works on first start with no setup step | Anyone who can reach the port before the first sign-in can take the account |

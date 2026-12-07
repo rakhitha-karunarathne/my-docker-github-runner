@@ -14,6 +14,8 @@ dispatcher (always on)                       gh-runner (one per job, short-lived
   └─ dashboard: http://localhost:8080
 ```
 
+Design docs: [requirements](docs/requirements.md) and [architecture](docs/architecture.md).
+
 ## 1. Create the access tokens (one per owner)
 
 GitHub fine-grained tokens are scoped to **one owner**. Create one for your user
@@ -274,8 +276,9 @@ What the watchdog can and can't do:
 - Leave *"Run workflows from fork pull requests"* **off** in private repos.
 - Job-level `container:` / `services:` may not work with the host-socket
   approach (path mapping). Plain `docker build` / `docker run` steps work.
-- The dashboard has no login (force kill is protected by a same-origin token). It's bound to `127.0.0.1`, so don't change the
-  port mapping to `0.0.0.0` unless you add authentication in front of it.
+- The dashboard needs a sign-in (see [Dashboard sign-in](#dashboard-sign-in)) and is
+  bound to `127.0.0.1`. Don't change the port mapping to `0.0.0.0`. To reach it
+  from elsewhere, use an HTTPS proxy, and change the default owner's password first.
 
 ## Troubleshooting
 
