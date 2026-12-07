@@ -94,6 +94,26 @@ header are rejected. It reuses the dispatcher's polling, so it costs no extra
 GitHub API calls (except one lookup per finished local job). Change the port with
 `DASHBOARD_PORT` in `.env`.
 
+## How polling works
+
+Polling only makes outgoing calls, so nothing on your PC is exposed.
+- **One request per repo** per poll: the newest runs, with every unfinished run
+  inspected. Unchanged answers (HTTP 304) don't count against the rate limit.
+- **Adaptive:** a repo is *active* while it has unfinished runs, and for
+  `HOT_HOLD_SECONDS` (30 min) after its last activity or push. Active repos are
+  polled every `POLL_SECONDS` (15s), quiet repos every `IDLE_POLL_SECONDS` (2 min).
+  A scheduled or manual workflow in a quiet repo may therefore wait up to ~2 min
+  for a runner.
+
+## Tests
+
+```powershell
+docker run --rm -v "${PWD}/dispatcher:/app" -w /app gh-runner-dispatcher:latest python -m unittest discover -s tests -t . -v
+```
+
+They need no network and no Docker daemon (GitHub and Docker are faked). CI
+runs them on every push and PR.
+
 ## 3. Use it in a workflow (private repos only)
 
 ```yaml
