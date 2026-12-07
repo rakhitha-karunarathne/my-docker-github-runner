@@ -64,6 +64,7 @@ def bare_dispatcher(repos=None):
     d.last_refresh = time.time()
     d.repo_state, d.pushed_at, d.next_poll, d.hot_until, d.active_runs = {}, {}, {}, {}, {}
     d.prev_local, d.recent = {}, deque(maxlen=30)
+    d.pending_deletes = deque()
     d.snapshot = {"generated_at": 0}
     return d
 
@@ -326,6 +327,48 @@ class TrackFinished(unittest.TestCase):
         self.assertEqual(d.prev_local, {})
 
 
+# --------------------------------------------------------------------------- force kill
+def runner_container(name="ldr-r-abc", repo="o/r", rid="42"):
+    c = mock.Mock(labels={D.L_APP: D.NAME_PREFIX, D.L_REPO: repo, D.L_RUNNER_ID: rid, D.L_OWNER: "o"})
+    c.name = name
+    return c
+
+
+class ForceKill(unittest.TestCase):
+    def test_kills_matching_container_and_queues_deregistration(self):
+        c = runner_container()
+        dk = mock.Mock()
+        dk.containers.list.return_value = [runner_container("ldr-r-abcd"), c]
+        pending = deque()
+        code, _ = D.force_kill_runner(dk, "ldr-r-abc", pending)
+        self.assertEqual(code, 200)
+        c.kill.assert_called_once()
+        self.assertEqual(list(pending), [("o", "o/r", "42")])
+        self.assertIn("force-killed", D.EVENTS[0]["message"])
+        # only containers carrying our label are considered
+        self.assertEqual(dk.containers.list.call_args.kwargs["filters"], {"label": f"{D.L_APP}={D.NAME_PREFIX}"})
+
+    def test_exact_name_only(self):
+        dk = mock.Mock()
+        dk.containers.list.return_value = [runner_container("ldr-r-abcd")]
+        self.assertEqual(D.force_kill_runner(dk, "ldr-r-abc", deque())[0], 404)
+
+    def test_invalid_names_rejected(self):
+        dk = mock.Mock()
+        for bad in ["", "../x", "a b", "x;rm", "-x", "a" * 200]:
+            self.assertEqual(D.force_kill_runner(dk, bad, deque())[0], 400, bad)
+        dk.containers.list.assert_not_called()
+
+    def test_reap_processes_pending_deregistrations(self):
+        d = bare_dispatcher()
+        gh = FakeGH()
+        d.ghs = {"o": gh}
+        d.pending_deletes.append(("o", "o/r", "42"))
+        d.reap()
+        self.assertEqual(gh.deleted, [("o/r", "42")])
+        self.assertFalse(d.pending_deletes)
+
+
 # --------------------------------------------------------------------------- dashboard
 def free_port() -> int:
     with socket.socket() as s:
@@ -339,7 +382,12 @@ class Dashboard(unittest.TestCase):
         cls.port = free_port()
         cls.patch = mock.patch.object(D, "DASHBOARD_PORT", cls.port)
         cls.patch.start()
+        cls.dk = mock.Mock()
+        cls.dk.containers.list.return_value = [runner_container("ldr-r-live")]
+        cls.patch_docker = mock.patch.object(D.docker, "from_env", return_value=cls.dk)
+        cls.patch_docker.start()
         fake = mock.Mock()
+        fake.pending_deletes = deque()
         fake.snapshot = {"generated_at": time.time(), "repos": [{"repo": "o/r", "jobs": []}]}
         wd = threading.Thread(target=time.sleep, args=(60,), daemon=True)
         wd.start()
@@ -349,6 +397,42 @@ class Dashboard(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.patch.stop()
+        cls.patch_docker.stop()
+
+    def csrf(self):
+        return json.loads(self.get("/api/status")[1])["csrf"]
+
+    def post(self, body, token=None, host=None, origin=None, ctype="application/json"):
+        headers = {"Host": host or f"localhost:{self.port}", "Content-Type": ctype}
+        if token is not None:
+            headers["X-CSRF-Token"] = token
+        if origin:
+            headers["Origin"] = origin
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/kill", method="POST",
+                                     data=json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def test_kill_requires_token(self):
+        self.assertEqual(self.post({"container": "ldr-r-live"})[0], 403)
+        self.assertEqual(self.post({"container": "ldr-r-live"}, token="wrong")[0], 403)
+
+    def test_kill_rejects_foreign_origin_and_host(self):
+        t = self.csrf()
+        self.assertEqual(self.post({"container": "ldr-r-live"}, token=t, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.post({"container": "ldr-r-live"}, token=t, host="evil.example")[0], 403)
+
+    def test_kill_requires_json(self):
+        self.assertEqual(self.post({"container": "ldr-r-live"}, token=self.csrf(), ctype="text/plain")[0], 415)
+
+    def test_kill_succeeds_with_token(self):
+        code, body = self.post({"container": "ldr-r-live"}, token=self.csrf(),
+                               origin=f"http://localhost:{self.port}")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(self.post({"container": "nope"}, token=self.csrf())[0], 404)
 
     def get(self, path, host=None):
         host = host or f"localhost:{self.port}"

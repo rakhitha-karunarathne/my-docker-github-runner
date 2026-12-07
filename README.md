@@ -89,7 +89,17 @@ Open **http://localhost:8080**. The dispatcher serves it, and it shows:
 - runner containers, recently finished local jobs, and security events
   (refused or killed runners)
 
-It's read-only and published on `127.0.0.1` only. Requests with any other `Host`
+**Force kill** (local running jobs and runner containers): stops that runner
+container immediately, after a confirmation warning. GitHub then marks the job
+**failed** with a generic "runner lost communication / shutdown" message. It
+doesn't say who stopped it, and containers the job started itself keep running.
+For a clean "Canceled by you" record, use GitHub's **Cancel workflow** button
+(the "open ↗" link) instead. Kills are listed under Security events.
+
+Apart from force kill it's read-only, and it's published on `127.0.0.1` only.
+The kill action also needs a per-process token that only the dashboard page
+itself can read, plus a same-origin check, so other websites open in your
+browser can't trigger it. Requests with any other `Host`
 header are rejected. It reuses the dispatcher's polling, so it costs no extra
 GitHub API calls (except one lookup per finished local job). Change the port with
 `DASHBOARD_PORT` in `.env`.
@@ -174,7 +184,7 @@ What the watchdog can and can't do:
 - Leave *"Run workflows from fork pull requests"* **off** in private repos.
 - Job-level `container:` / `services:` may not work with the host-socket
   approach (path mapping). Plain `docker build` / `docker run` steps work.
-- The dashboard has no login. It's bound to `127.0.0.1`, so don't change the
+- The dashboard has no login (force kill is protected by a same-origin token). It's bound to `127.0.0.1`, so don't change the
   port mapping to `0.0.0.0` unless you add authentication in front of it.
 
 ## Troubleshooting

@@ -62,6 +62,9 @@
   .p-ok { color: var(--green); background: var(--green-bg); }
   .p-bad { color: var(--red); background: var(--red-bg); }
   .p-gray { color: var(--muted); background: var(--gray-bg); }
+  .kill { font: inherit; font-size: 12px; color: var(--red); background: transparent; border: 1px solid var(--red);
+          border-radius: 6px; padding: 1px 8px; cursor: pointer; margin-left: 8px; white-space: nowrap; }
+  .kill:hover { background: var(--red-bg); }
   .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin-left: 6px; }
   .empty { background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; padding: 22px; text-align: center; color: var(--muted); }
   .wrap { overflow-x: auto; }
@@ -184,6 +187,8 @@ function render() {
       <div class="v">${minRate == null ? "–" : Math.round(minRate * 100) + "%"}</div>
       <div class="sub">${rates.map(([o, r]) => `${esc(o)}: ${r.remaining}/${r.limit}`).join("<br>")}</div></div>`;
 
+  runningContainers = new Set((data.containers || []).filter(c => c.status === "running").map(c => c.name));
+
   // projects grouped by owner
   const byOwner = {};
   for (const r of repos) {
@@ -217,7 +222,8 @@ function render() {
             <td class="hide-sm mono">${esc(j.branch)}</td>
             <td class="hide-sm mono">${esc(j.runner) || '<span class="muted">–</span>'}</td>
             <td class="num" data-job="${esc(j.id)}">${jobTime(j, now)}</td>
-            <td><a href="${safeUrl(j.url)}" target="_blank" rel="noopener">open ↗</a></td>
+            <td style="white-space:nowrap"><a href="${safeUrl(j.url)}" target="_blank" rel="noopener">open ↗</a>${
+              j.local && j.status === "in_progress" && runningContainers.has(j.runner) ? killBtn(j.runner, `${j.workflow} · ${j.name}`) : ""}</td>
           </tr>`).join("")}
         </table></div></div>`;
     }).join("")}</div>`).join("")
@@ -227,14 +233,15 @@ function render() {
   const jobByRunner = Object.fromEntries(local.filter(j => j.runner).map(j => [j.runner, j]));
   const cs = (data.containers || []).slice().sort((a, b) => b.created - a.created);
   $("runners").innerHTML = cs.length ? `<div class="card"><div class="wrap"><table>
-      <tr><th>Container</th><th>Repo</th><th>State</th><th>Job</th><th>Age</th></tr>
+      <tr><th>Container</th><th>Repo</th><th>State</th><th>Job</th><th>Age</th><th></th></tr>
       ${cs.map(c => {
         const j = jobByRunner[c.name];
         return `<tr><td class="mono">${esc(c.name)}</td><td>${esc(c.repo)}</td>
           <td>${c.status === "running" ? (j ? '<span class="pill p-run">busy</span>' : '<span class="pill p-start">idle / connecting</span>')
                                        : `<span class="pill p-gray">${esc(c.status)}</span>`}</td>
           <td>${j ? `${esc(j.workflow)} · ${esc(j.name)}` : '<span class="muted">–</span>'}</td>
-          <td class="num">${dur(now - c.created)}</td></tr>`;
+          <td class="num">${dur(now - c.created)}</td>
+          <td>${c.status === "running" ? killBtn(c.name, j ? `${j.workflow} · ${j.name}` : "") : ""}</td></tr>`;
       }).join("")}</table></div></div>`
     : `<div class="empty">No runner containers. Runners start automatically when a local job is queued.</div>`;
 
@@ -270,6 +277,49 @@ async function poll() {
   render();
 }
 $("showHosted").addEventListener("change", render);
+
+let runningContainers = new Set();
+function killBtn(name, label) {
+  return `<button class="kill" data-kill="${esc(name)}" data-label="${esc(label)}" title="Force-kill this local runner">force kill</button>`;
+}
+document.addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-kill]");
+  if (!btn) return;
+  const name = btn.dataset.kill, label = btn.dataset.label;
+  const warning =
+    `FORCE-KILL local runner "${name}"?` + (label ? `
+Job: ${label}` : "") + `
+
+` +
+    `• The job stops immediately on this machine.
+` +
+    `• GitHub will mark the job FAILED with a generic "runner lost communication / shutdown" message. ` +
+    `It will NOT say that you stopped it.
+` +
+    `• Other jobs in the same run keep going; a failed job may make the whole run fail.
+` +
+    `• Containers the job started itself (e.g. docker run -d, docker compose up) keep running; check "docker ps".
+
+` +
+    `For a clean "Canceled by you" record, cancel instead with GitHub's "Cancel workflow" button (open ↗).
+
+` +
+    `Kill it now?`;
+  if (!confirm(warning)) return;
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/kill", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": (data && data.csrf) || "" },
+      body: JSON.stringify({ container: name }),
+    });
+    const j = await r.json().catch(() => ({}));
+    alert(r.ok ? `Killed: ${name}` : `Not killed (${r.status}): ${j.message || "error"}`);
+  } catch (e) {
+    alert("Not killed: can't reach the dispatcher.");
+  }
+  poll();
+});
 poll();
 setInterval(poll, 3000);
 // tick the timers between polls without re-fetching
