@@ -1,0 +1,20 @@
+# --- credentials: never commit ---
+# GitHub tokens (and anything else placed under secrets/)
+secrets/**
+!secrets/
+!secrets/tokens/
+!secrets/tokens/.gitkeep
+# local config (may hold overrides)
+.env
+.env.*
+!.env.example
+# common secret file types, anywhere
+*.pem
+*.key
+*.p12
+*.pfx
+*token*.txt
+
+# --- misc ---
+__pycache__/
+*.pyc
