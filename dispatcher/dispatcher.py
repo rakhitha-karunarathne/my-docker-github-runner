@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import json
+from datetime import datetime
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -49,6 +50,12 @@ NAME_PREFIX = os.environ.get("RUNNER_NAME_PREFIX", "ldr")
 MAX_RUNNERS = _env_int("MAX_RUNNERS", 4)
 POLL_SECONDS = _env_int("POLL_SECONDS", 15)
 REPO_REFRESH_SECONDS = _env_int("REPO_REFRESH_SECONDS", 600)
+# Adaptive polling: "hot" repos (active runs, or a recent push) are polled every
+# POLL_SECONDS; quiet repos every IDLE_POLL_SECONDS. A repo stays hot for
+# HOT_HOLD_SECONDS after its last activity.
+IDLE_POLL_SECONDS = _env_int("IDLE_POLL_SECONDS", 120)
+HOT_HOLD_SECONDS = _env_int("HOT_HOLD_SECONDS", 1800)
+RUNS_PAGE = 50  # newest runs inspected per repo per poll
 IDLE_TIMEOUT_SECONDS = _env_int("IDLE_TIMEOUT_SECONDS", 900)
 WATCHDOG_SECONDS = _env_int("WATCHDOG_SECONDS", 20)
 WATCHDOG_FAIL_CLOSED_SECONDS = _env_int("WATCHDOG_FAIL_CLOSED_SECONDS", 300)
@@ -254,6 +261,27 @@ def kill_container(c) -> None:
 # --------------------------------------------------------------------------- #
 # Watchdog: stop runners of repos that are no longer private
 # --------------------------------------------------------------------------- #
+def watchdog_verdict(gh: "GitHub | None", full: str, first_fail: dict, now: float) -> str | None:
+    """Return a reason to kill this repo's runners, or None if it is verified private.
+    Fails closed: errors for longer than WATCHDOG_FAIL_CLOSED_SECONDS => kill."""
+    if not full or gh is None:
+        return "runner has no known repo/owner token"
+    try:
+        code, data = gh.repo_conditional(full)
+        if code == 200:
+            first_fail.pop(full, None)
+            return None if is_private(data) else f"visibility is now {(data or {}).get('visibility')!r}"
+        if code in (404, 410):
+            return f"repo no longer accessible (HTTP {code})"
+        raise RuntimeError(f"HTTP {code}")
+    except Exception as e:
+        t0 = first_fail.setdefault(full, now)
+        if now - t0 >= WATCHDOG_FAIL_CLOSED_SECONDS:
+            return f"visibility unverifiable for {int(now - t0)}s ({e})"
+        log.warning("watchdog: could not verify %s: %s", full, e)
+        return None
+
+
 def watchdog(tokens: dict[str, str], stop: threading.Event) -> None:
     dk = docker.from_env()
     ghs = {o: GitHub(o, t) for o, t in tokens.items()}
@@ -272,26 +300,7 @@ def watchdog(tokens: dict[str, str], stop: threading.Event) -> None:
         for full, cs in by_repo.items():
             owner = cs[0].labels.get(L_OWNER, "")
             gh = ghs.get(owner)
-            reason = None
-            if not full or gh is None:
-                reason = "runner has no known repo/owner token"
-            else:
-                try:
-                    code, data = gh.repo_conditional(full)
-                    if code == 200:
-                        first_fail.pop(full, None)
-                        if not is_private(data):
-                            reason = f"visibility is now {data.get('visibility')!r}"
-                    elif code in (404, 410):
-                        reason = f"repo no longer accessible (HTTP {code})"
-                    else:
-                        raise RuntimeError(f"HTTP {code}")
-                except Exception as e:
-                    t0 = first_fail.setdefault(full, time.time())
-                    if time.time() - t0 >= WATCHDOG_FAIL_CLOSED_SECONDS:
-                        reason = f"visibility unverifiable for {int(time.time() - t0)}s ({e})"
-                    else:
-                        log.warning("watchdog: could not verify %s: %s", full, e)
+            reason = watchdog_verdict(gh, full, first_fail, time.time())
             if reason:
                 log.critical("WATCHDOG: killing %d runner(s) for %s: %s", len(cs), full, reason)
                 add_event("critical", full, f"watchdog killed {len(cs)} runner(s): {reason}")
@@ -316,6 +325,10 @@ class Dispatcher:
         self.repos: dict[str, list[str]] = {}
         self.last_refresh = 0.0
         self.repo_state: dict[str, dict] = {}
+        self.pushed_at: dict[str, float] = {}
+        self.next_poll: dict[str, float] = {}
+        self.hot_until: dict[str, float] = {}
+        self.active_runs: dict[str, int] = {}
         self.prev_local: dict[int, dict] = {}
         self.recent: deque = deque(maxlen=30)
         self.snapshot: dict = {"generated_at": 0, "repos": [], "containers": [], "recent": [],
@@ -344,6 +357,13 @@ class Dispatcher:
                 continue
             mine = [r for r in repos if r.get("owner", {}).get("login", "").lower() == owner.lower()]
             served = sorted(r["full_name"] for r in mine if is_private(r))
+            for r in mine:
+                if is_private(r) and r.get("pushed_at"):
+                    try:
+                        self.pushed_at[r["full_name"]] = datetime.fromisoformat(
+                            r["pushed_at"].replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        pass
             skipped = len(mine) - len(served)
             self.repos[owner] = served
             log.info("PRIVATE-ONLY: %s: %d private repos served, %d non-private skipped",
@@ -380,17 +400,18 @@ class Dispatcher:
     def scan_repo(self, gh: GitHub, full: str) -> list[dict]:
         """All active jobs of a repo (local and GitHub-hosted), for dispatch + dashboard."""
         jobs = []
-        # A run can hold queued jobs in any of these states (e.g. "pending" after
-        # a concurrency group hand-over). Unchanged polls are 304s and free.
-        for status in ("queued", "pending", "requested", "waiting", "in_progress"):
-            runs = gh.get(f"/repos/{full}/actions/runs",
-                          {"status": status, "per_page": 100}, cache=True)
-            for run in runs.get("workflow_runs", []):
-                data = gh.get(f"/repos/{full}/actions/runs/{run['id']}/jobs",
-                              {"filter": "latest", "per_page": 100}, cache=True)
-                for j in data.get("jobs", []):
-                    if j.get("status") in ("queued", "in_progress", "waiting", "pending", "requested"):
-                        jobs.append(job_record(j, run, full, gh.owner))
+        # One request per repo: the newest runs, unfiltered. Every run that isn't
+        # "completed" (queued, pending, requested, waiting, in_progress, ...) is
+        # inspected. Unchanged polls are 304s and don't count against the limit.
+        runs = gh.get(f"/repos/{full}/actions/runs", {"per_page": RUNS_PAGE}, cache=True)
+        active_runs = [r for r in runs.get("workflow_runs", []) if r.get("status") != "completed"]
+        for run in active_runs:
+            data = gh.get(f"/repos/{full}/actions/runs/{run['id']}/jobs",
+                          {"filter": "latest", "per_page": 100}, cache=True)
+            for j in data.get("jobs", []):
+                if j.get("status") in ("queued", "in_progress", "waiting", "pending", "requested"):
+                    jobs.append(job_record(j, run, full, gh.owner))
+        self.active_runs[full] = len(active_runs)
         return jobs
 
     def handle_repo(self, gh: GitHub, full: str, active: int) -> int:
@@ -476,6 +497,14 @@ class Dispatcher:
             self.recent.appendleft(final)
         self.prev_local = current
 
+    def polling_summary(self) -> dict:
+        now = time.time()
+        served = [r for lst in self.repos.values() for r in lst]
+        hot = sorted(r for r in served if now < self.hot_until.get(r, 0)
+                     or now - self.pushed_at.get(r, 0) < HOT_HOLD_SECONDS)
+        return {"hot": len(hot), "idle": len(served) - len(hot), "hot_repos": hot,
+                "hot_seconds": POLL_SECONDS, "idle_seconds": IDLE_POLL_SECONDS}
+
     def build_snapshot(self, cycle_seconds: float) -> None:
         containers = []
         try:
@@ -494,12 +523,20 @@ class Dispatcher:
             "labels": RUNNER_LABELS,
             "required_label": REQUIRED_LABEL,
             "served": {o: len(r) for o, r in self.repos.items()},
+            "polling": self.polling_summary(),
             "rate": {o: gh.rate for o, gh in self.ghs.items()},
             "repos": repos,
             "containers": containers,
             "recent": list(self.recent),
             "events": list(EVENTS),
         }
+
+    def is_hot(self, full: str, now: float) -> bool:
+        """Hot = active runs/jobs now, or activity / a push within HOT_HOLD_SECONDS."""
+        if self.active_runs.get(full) or (self.repo_state.get(full) or {}).get("jobs"):
+            self.hot_until[full] = now + HOT_HOLD_SECONDS
+        return (now < self.hot_until.get(full, 0)
+                or now - self.pushed_at.get(full, 0) < HOT_HOLD_SECONDS)
 
     # ---- main loop ------------------------------------------------------ #
     def cycle(self) -> None:
@@ -514,6 +551,9 @@ class Dispatcher:
         active = len(our_containers(self.dk, all_=False))
         for owner, gh in self.ghs.items():
             for full in list(self.repos.get(owner, [])):
+                now = time.time()
+                if now < self.next_poll.get(full, 0):
+                    continue
                 try:
                     active += self.handle_repo(gh, full, active)
                 except RateLimited as e:
@@ -521,6 +561,8 @@ class Dispatcher:
                     break
                 except Exception as e:
                     log.warning("%s: %s", full, e)
+                hot = self.is_hot(full, now)
+                self.next_poll[full] = now + (POLL_SECONDS if hot else IDLE_POLL_SECONDS) - 1
         self.track_finished()
         self.build_snapshot(time.time() - t0)
 

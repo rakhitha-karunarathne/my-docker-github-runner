@@ -178,7 +178,8 @@ function render() {
     <div class="tile"><div class="k">Queued locally</div><div class="v">${queuedLocal}
       ${waitingSlot ? `<small>(${waitingSlot} waiting for slot)</small>` : ""}</div></div>
     <div class="tile"><div class="k">GitHub-hosted active</div><div class="v">${hosted}</div></div>
-    <div class="tile"><div class="k">Private repos served</div><div class="v">${served}</div></div>
+    <div class="tile"><div class="k">Private repos served</div><div class="v">${served}</div>
+      ${data.polling ? `<div class="sub" title="${esc((data.polling.hot_repos || []).join(", "))}">${data.polling.hot} active (every ${data.polling.hot_seconds}s)<br>${data.polling.idle} quiet (every ${Math.round(data.polling.idle_seconds / 60)}m)</div>` : ""}</div>
     <div class="tile"><div class="k">API budget left</div>
       <div class="v">${minRate == null ? "–" : Math.round(minRate * 100) + "%"}</div>
       <div class="sub">${rates.map(([o, r]) => `${esc(o)}: ${r.remaining}/${r.limit}`).join("<br>")}</div></div>`;
