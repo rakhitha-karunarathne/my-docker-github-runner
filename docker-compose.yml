@@ -11,7 +11,10 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./secrets/tokens:/run/secrets/tokens:ro
-    # Dashboard: published on localhost only (no auth; read-only).
+      # Dashboard users file and token signing key. Writable: the dispatcher seeds the default
+      # owner, and users and owners change passwords, two-factor and users in the dashboard.
+      - ./secrets/dashboard:/run/secrets/dashboard
+    # Dashboard: published on localhost only, and needs a sign-in.
     ports:
       - "127.0.0.1:${DASHBOARD_PORT:-8080}:${DASHBOARD_PORT:-8080}"
     healthcheck:

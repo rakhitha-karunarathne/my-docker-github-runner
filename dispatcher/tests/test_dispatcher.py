@@ -5,13 +5,17 @@ Run (from repo root):
 or locally with requests + docker installed:
     cd dispatcher && python -m unittest discover -s tests -t . -v
 """
+import base64
+import http.client
+import io
 import json
 import socket
+import tempfile
 import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
+import urllib.parse
+from pathlib import Path
 from collections import deque
 from unittest import mock
 
@@ -376,16 +380,382 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+PASSWORD = "correct horse battery"
+RFC_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"   # RFC 6238 test key "12345678901234567890"
+
+
+def now_step() -> int:
+    return int(time.time() // D.TOTP_STEP)
+
+
+class TempUsers(unittest.TestCase):
+    """Each test gets its own users file and signing-key file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "users.txt"
+        self.patches = [mock.patch.object(D, "DASHBOARD_USERS_FILE", self.path),
+                        mock.patch.object(D, "DASHBOARD_JWT_KEY_FILE", Path(self.tmp.name) / "jwt.key")]
+        for p in self.patches:
+            p.start()
+        self.guard = D.LoginGuard()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def users(self, **spec):
+        """users(alice="owner", bob="user") -> write those users, all with PASSWORD."""
+        h = D.hash_password(PASSWORD)
+        D.write_users(self.path, {n: D.new_user(h, role) for n, role in spec.items()})
+        return D.load_users(self.path)
+
+
+class PasswordHash(unittest.TestCase):
+    def test_roundtrip_and_wrong_password(self):
+        h = D.hash_password(PASSWORD)
+        self.assertTrue(h.startswith("scrypt$16384$8$1$"))
+        self.assertTrue(D.verify_password(PASSWORD, h))
+        self.assertFalse(D.verify_password(PASSWORD + "x", h))
+        self.assertNotEqual(h, D.hash_password(PASSWORD))  # random salt
+
+    def test_malformed_hashes_fail_closed(self):
+        for bad in ["", "plain", "scrypt$1$2$3", "md5$16384$8$1$AAAA$AAAA",
+                    "scrypt$16384$8$1$!!!$AAAA", "scrypt$x$8$1$AAAA$AAAA",
+                    "scrypt$1048576$64$16$AAAA$AAAA"]:  # last: cost above the memory cap
+            self.assertFalse(D.verify_password(PASSWORD, bad), bad)
+
+
+class Totp(unittest.TestCase):
+    def test_rfc_vectors(self):
+        for t, code in [(59, "287082"), (1111111109, "081804"), (1234567890, "005924"), (2000000000, "279037")]:
+            self.assertEqual(D.totp_code(RFC_SECRET, t // 30), code, t)
+
+    def test_match_allows_one_step_of_drift_only(self):
+        self.assertEqual(D.totp_match(RFC_SECRET, "287082", now=59), 1)
+        self.assertEqual(D.totp_match(RFC_SECRET, "287 082", now=59 + 30), 1)
+        self.assertIsNone(D.totp_match(RFC_SECRET, "287082", now=59 + 90))
+        for bad in ["", "28708", "abcdef", "2870821"]:
+            self.assertIsNone(D.totp_match(RFC_SECRET, bad, now=59), bad)
+
+    def test_new_secret_and_uri(self):
+        sec = D.totp_new_secret()
+        self.assertTrue(D.totp_valid_secret(sec))
+        self.assertFalse(D.totp_valid_secret("not base32!"))
+        self.assertIn(f"secret={sec}", D.totp_uri("alice", sec))
+
+
+class UsersFile(TempUsers):
+    def test_missing_file_means_no_users(self):
+        self.assertEqual(D.load_users(self.path), {})
+
+    def test_roundtrip_with_all_fields(self):
+        users = {"alice": dict(D.new_user(D.hash_password(PASSWORD), "owner"), totp=RFC_SECRET),
+                 "bob": D.new_user(D.hash_password(PASSWORD), "user", must_change=True)}
+        D.write_users(self.path, users)
+        self.assertEqual(D.load_users(self.path), users)
+        self.assertIn(":role=owner", self.path.read_text())
+        self.assertIn(":change=1", self.path.read_text())
+
+    def test_skips_comments_bad_lines_and_tolerates_bom_crlf(self):
+        h = D.hash_password(PASSWORD)
+        self.path.write_bytes(("﻿# comment\r\n\r\nalice:" + h + "\r\nbad line\r\nbob:plaintext\r\n"
+                               "eve:" + h + ":totp=!!!\r\nmallory:" + h + ":role=admin\r\n").encode("utf-8"))
+        self.assertEqual(list(D.load_users(self.path)), ["alice"])
+        self.assertEqual(D.load_users(self.path)["alice"]["role"], "user")
+
+    def run_cli(self, cmd, *args, passwords=(), inputs=()):
+        with mock.patch.object(D.getpass, "getpass", side_effect=list(passwords)), \
+             mock.patch("builtins.input", side_effect=list(inputs)), \
+             mock.patch("sys.stdout", new_callable=io.StringIO), mock.patch("sys.stderr", new_callable=io.StringIO):
+            return D.users_cli(cmd, list(args))
+
+    def test_cli_first_user_is_owner(self):
+        self.assertEqual(self.run_cli("add-user", "alice", passwords=[PASSWORD, PASSWORD]), 0)
+        self.assertEqual(self.run_cli("add-user", "bob", passwords=[PASSWORD, PASSWORD]), 0)
+        users = D.load_users(self.path)
+        self.assertEqual((users["alice"]["role"], users["bob"]["role"]), ("owner", "user"))
+        self.assertTrue(users["alice"]["must_change"] and users["bob"]["must_change"])
+        self.assertEqual(self.run_cli("set-role", "bob", "owner"), 0)
+        self.assertEqual(D.load_users(self.path)["bob"]["role"], "owner")
+        self.assertEqual(self.run_cli("set-role", "bob", "admin"), 2)
+
+    def test_cli_add_change_totp_remove(self):
+        self.assertEqual(self.run_cli("add-user", "alice", passwords=[PASSWORD, PASSWORD]), 0)
+        # short or mismatched passwords are refused and change nothing
+        self.assertEqual(self.run_cli("add-user", "bob", passwords=["short", "short"]), 2)
+        self.assertEqual(self.run_cli("add-user", "bob", passwords=[PASSWORD, PASSWORD + "x"]), 2)
+        self.assertNotIn("bob", D.load_users(self.path))
+        # enable TOTP: the confirmation code must come from the new secret
+        with mock.patch.object(D, "totp_new_secret", return_value=RFC_SECRET):
+            code = D.totp_code(RFC_SECRET, now_step())
+            self.assertEqual(self.run_cli("enable-totp", "alice", inputs=["000000", code]), 0)
+        self.assertEqual(D.load_users(self.path)["alice"]["totp"], RFC_SECRET)
+        # setting a new password keeps TOTP and role; the user must change it at sign-in
+        self.assertEqual(self.run_cli("add-user", "alice", passwords=["another long pass"] * 2), 0)
+        u = D.load_users(self.path)["alice"]
+        self.assertTrue(D.verify_password("another long pass", u["hash"]))
+        self.assertEqual((u["totp"], u["role"], u["must_change"]), (RFC_SECRET, "owner", True))
+        self.assertEqual(self.run_cli("disable-totp", "alice"), 0)
+        self.assertIsNone(D.load_users(self.path)["alice"]["totp"])
+        self.assertEqual(self.run_cli("remove-user", "alice"), 0)
+        self.assertEqual(D.load_users(self.path), {})
+        self.assertEqual(self.run_cli("remove-user", "alice"), 1)
+        self.assertEqual(self.run_cli("add-user", "bad name", passwords=[PASSWORD, PASSWORD]), 2)
+
+    def test_cli_enable_totp_gives_up_after_wrong_codes(self):
+        self.run_cli("add-user", "alice", passwords=[PASSWORD, PASSWORD])
+        self.assertEqual(self.run_cli("enable-totp", "alice", inputs=["000000"] * 3), 1)
+        self.assertIsNone(D.load_users(self.path)["alice"]["totp"])
+
+
+class DefaultOwner(TempUsers):
+    def test_seeded_once_when_there_are_no_users(self):
+        self.assertTrue(D.seed_default_owner())
+        u = D.load_users(self.path)["admin"]
+        self.assertTrue(D.verify_password("admin", u["hash"]))
+        self.assertEqual((u["role"], u["must_change"]), ("owner", True))
+        self.assertFalse(D.seed_default_owner())   # never again while users exist
+        self.assertEqual(list(D.load_users(self.path)), ["admin"])
+
+    def test_not_seeded_over_existing_users(self):
+        self.users(alice="owner")
+        self.assertFalse(D.seed_default_owner())
+        self.assertNotIn("admin", D.load_users(self.path))
+
+    def test_name_and_password_configurable(self):
+        with mock.patch.object(D, "DASHBOARD_DEFAULT_OWNER", "root"), \
+             mock.patch.object(D, "DASHBOARD_DEFAULT_PASSWORD", "s3cret-seed"):
+            self.assertTrue(D.seed_default_owner())
+        self.assertTrue(D.verify_password("s3cret-seed", D.load_users(self.path)["root"]["hash"]))
+
+    def test_unwritable_file_is_reported_not_fatal(self):
+        with mock.patch.object(D, "write_users", side_effect=OSError("read-only file system")):
+            self.assertFalse(D.seed_default_owner())
+
+
+class Jwt(TempUsers):
+    KEY = b"k" * 32
+
+    def test_roundtrip(self):
+        t = D.jwt_encode({"use": "login", "sub": "alice", "exp": time.time() + 60}, self.KEY)
+        self.assertEqual(t.count("."), 2)
+        self.assertEqual(D.jwt_decode(t, self.KEY, "login")["sub"], "alice")
+
+    def test_rejects_tampering_wrong_key_expiry_and_use(self):
+        t = D.jwt_encode({"use": "login", "sub": "alice", "exp": time.time() + 60}, self.KEY)
+        head, body, sig = t.split(".")
+        evil = D._b64url(json.dumps({"use": "login", "sub": "root", "exp": time.time() + 60}).encode())
+        self.assertIsNone(D.jwt_decode(f"{head}.{evil}.{sig}", self.KEY, "login"))
+        self.assertIsNone(D.jwt_decode(t, b"x" * 32, "login"))
+        self.assertIsNone(D.jwt_decode(t, self.KEY, "totp-setup"))
+        old = D.jwt_encode({"use": "login", "sub": "alice", "exp": time.time() - 1}, self.KEY)
+        self.assertIsNone(D.jwt_decode(old, self.KEY, "login"))
+        no_exp = D.jwt_encode({"use": "login", "sub": "alice"}, self.KEY)
+        self.assertIsNone(D.jwt_decode(no_exp, self.KEY, "login"))
+        for junk in [None, "", "a.b", "a.b.c.d", "!!.!!.!!", t + "x", "a.b.c"]:
+            self.assertIsNone(D.jwt_decode(junk, self.KEY, "login"), junk)
+
+    def test_rejects_other_algorithms(self):
+        claims = D._b64url(json.dumps({"use": "login", "sub": "alice", "exp": time.time() + 60}).encode())
+        none_head = D._b64url(json.dumps({"alg": "none", "typ": "JWT"}).encode())
+        self.assertIsNone(D.jwt_decode(f"{none_head}.{claims}.", self.KEY, "login"))
+        h512 = D._b64url(json.dumps({"alg": "HS512", "typ": "JWT"}).encode())
+        sig = D._b64url(D.hmac.new(self.KEY, f"{h512}.{claims}".encode(), D.hashlib.sha512).digest())
+        self.assertIsNone(D.jwt_decode(f"{h512}.{claims}.{sig}", self.KEY, "login"))
+
+    def test_login_token_dies_with_password_change_or_removal(self):
+        users = self.users(alice="owner")
+        t = D.issue_login_token(self.KEY, "alice", users["alice"]["hash"], 3600)
+        self.assertEqual(D.check_login_token(self.KEY, t, users)["sub"], "alice")
+        users["alice"]["hash"] = D.hash_password("a different password")
+        self.assertIsNone(D.check_login_token(self.KEY, t, users))
+        self.assertIsNone(D.check_login_token(self.KEY, t, {}))
+
+    def test_csrf_is_per_token(self):
+        users = self.users(alice="owner")
+        a = D.check_login_token(self.KEY, D.issue_login_token(self.KEY, "alice", users["alice"]["hash"], 60), users)
+        b = D.check_login_token(self.KEY, D.issue_login_token(self.KEY, "alice", users["alice"]["hash"], 60), users)
+        self.assertNotEqual(D.csrf_for(self.KEY, a), D.csrf_for(self.KEY, b))
+
+    def test_key_file_created_once_and_reused(self):
+        k1 = D.load_or_create_jwt_key()
+        self.assertGreaterEqual(len(k1), 32)
+        self.assertEqual(D.load_or_create_jwt_key(), k1)
+        D.DASHBOARD_JWT_KEY_FILE.write_text(base64.b64encode(b"short").decode())
+        k2 = D.load_or_create_jwt_key()
+        self.assertNotEqual(k2, k1)
+        self.assertEqual(len(k2), 32)
+
+
+class Login(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        h = D.hash_password(PASSWORD)
+        cls.users = {"alice": D.new_user(h), "tina": dict(D.new_user(h), totp=RFC_SECRET)}
+
+    def setUp(self):
+        self.g = D.LoginGuard()
+
+    def test_ok_and_wrong(self):
+        self.assertEqual(D.check_login(self.g, self.users, "alice", PASSWORD), "ok")
+        self.assertEqual(D.check_login(self.g, self.users, "alice", "nope"), "bad")
+        self.assertEqual(D.check_login(self.g, self.users, "nobody", PASSWORD), "bad")
+        self.assertEqual(D.check_login(self.g, {}, "alice", PASSWORD), "nousers")
+
+    def test_lockout_per_user_and_shared_for_unknown_names(self):
+        for _ in range(D.LOGIN_MAX_FAILURES):
+            D.check_login(self.g, self.users, "alice", "nope")
+        self.assertEqual(D.check_login(self.g, self.users, "alice", PASSWORD), "locked")
+        self.assertEqual(D.check_login(self.g, self.users, "tina", PASSWORD,
+                                       D.totp_code(RFC_SECRET, now_step())), "ok")
+        for i in range(D.LOGIN_MAX_FAILURES):
+            D.check_login(self.g, self.users, f"guess{i}", "x")
+        self.assertEqual(D.check_login(self.g, self.users, "someone", "x"), "locked")
+
+    def test_lockout_expires(self):
+        old = time.time() - D.LOGIN_WINDOW_SECONDS - 1
+        for _ in range(D.LOGIN_MAX_FAILURES):
+            self.g.record_failure("alice", old)
+        self.assertEqual(D.check_login(self.g, self.users, "alice", PASSWORD), "ok")
+
+    def test_totp_required_and_not_replayable(self):
+        code = D.totp_code(RFC_SECRET, now_step())
+        wrong = "000000" if code != "000000" else "111111"
+        self.assertEqual(D.check_login(self.g, self.users, "tina", PASSWORD), "bad")
+        self.assertEqual(D.check_login(self.g, self.users, "tina", PASSWORD, wrong), "bad")
+        self.assertEqual(D.check_login(self.g, self.users, "tina", "nope", code), "bad")
+        self.assertEqual(D.check_login(self.g, self.users, "tina", PASSWORD, code), "ok")
+        self.assertEqual(D.check_login(self.g, self.users, "tina", PASSWORD, code), "bad")  # replay
+
+
+class SelfService(TempUsers):
+    NEW = "a brand new password"
+    KEY = b"k" * 32
+
+    def test_change_password_keeps_totp_role_and_clears_forced_change(self):
+        D.write_users(self.path, {"alice": dict(D.new_user(D.hash_password(PASSWORD), "owner", True),
+                                                totp=RFC_SECRET)})
+        code, _, hashed = D.change_password(self.guard, "alice", PASSWORD, self.NEW)
+        self.assertEqual(code, 200)
+        u = D.load_users(self.path)["alice"]
+        self.assertEqual(u["hash"], hashed)
+        self.assertTrue(D.verify_password(self.NEW, u["hash"]))
+        self.assertEqual((u["totp"], u["role"], u["must_change"]), (RFC_SECRET, "owner", False))
+
+    def test_change_password_refusals_change_nothing(self):
+        self.users(alice="owner")
+        before = self.path.read_text()
+        self.assertEqual(D.change_password(self.guard, "alice", "wrong", self.NEW)[0], 403)
+        self.assertEqual(D.change_password(self.guard, "alice", PASSWORD, "short")[0], 400)
+        self.assertEqual(D.change_password(self.guard, "alice", PASSWORD, PASSWORD)[0], 400)
+        self.assertEqual(D.change_password(self.guard, "ghost", PASSWORD, self.NEW)[0], 403)
+        self.assertEqual(self.path.read_text(), before)
+
+    def test_wrong_current_passwords_lock_out(self):
+        self.users(alice="owner")
+        for _ in range(D.LOGIN_MAX_FAILURES):
+            D.change_password(self.guard, "alice", "wrong", self.NEW)
+        self.assertEqual(D.change_password(self.guard, "alice", PASSWORD, self.NEW)[0], 429)
+
+    def test_read_only_file_reports_error(self):
+        self.users(alice="owner")
+        with mock.patch.object(D, "write_users", side_effect=OSError("read-only file system")):
+            code, msg, hashed = D.change_password(self.guard, "alice", PASSWORD, self.NEW)
+        self.assertEqual((code, hashed), (500, None))
+        self.assertIn("README", msg)
+
+    def test_totp_enable_and_disable(self):
+        self.users(alice="owner", bob="user")
+        start = D.totp_start(self.KEY, "alice")
+        secret = start["secret"].replace(" ", "")
+        self.assertIn(secret, start["uri"])
+        code = D.totp_code(secret, now_step())
+        # wrong password, wrong code, other user's or forged setup token: refused
+        self.assertEqual(D.totp_enable(self.guard, self.KEY, "alice", "nope", code, start["setup"])[0], 403)
+        self.assertEqual(D.totp_enable(self.guard, self.KEY, "alice", PASSWORD, "000000"
+                                       if code != "000000" else "111111", start["setup"])[0], 400)
+        self.assertEqual(D.totp_enable(self.guard, self.KEY, "bob", PASSWORD, code, start["setup"])[0], 400)
+        self.assertEqual(D.totp_enable(self.guard, b"x" * 32, "alice", PASSWORD, code, start["setup"])[0], 400)
+        self.assertIsNone(D.load_users(self.path)["alice"]["totp"])
+        self.assertEqual(D.totp_enable(self.guard, self.KEY, "alice", PASSWORD, code, start["setup"])[0], 200)
+        self.assertEqual(D.load_users(self.path)["alice"]["totp"], secret)
+        # disabling needs the password and a fresh code (the one just used is spent)
+        self.assertEqual(D.totp_disable(self.guard, "alice", PASSWORD, code)[0], 403)
+        self.assertEqual(D.totp_disable(self.guard, "alice", PASSWORD, D.totp_code(secret, now_step() + 1))[0], 200)
+        self.assertIsNone(D.load_users(self.path)["alice"]["totp"])
+        self.assertEqual(D.totp_disable(self.guard, "alice", PASSWORD, "123456")[0], 400)
+
+    def test_totp_setup_token_expires(self):
+        self.users(alice="owner")
+        with mock.patch.object(D, "TOTP_SETUP_SECONDS", -1):
+            start = D.totp_start(self.KEY, "alice")
+        code = D.totp_code(start["secret"].replace(" ", ""), now_step())
+        self.assertEqual(D.totp_enable(self.guard, self.KEY, "alice", PASSWORD, code, start["setup"])[0], 400)
+
+
+class ManageUsers(TempUsers):
+    def test_only_owners(self):
+        self.users(alice="owner", bob="user")
+        self.assertEqual(D.manage_user("bob", "add", "carol")[0], 403)
+        self.assertEqual(D.manage_user("ghost", "add", "carol")[0], 403)
+        self.assertNotIn("carol", D.load_users(self.path))
+
+    def test_add_gives_one_time_password_that_must_be_changed(self):
+        self.users(alice="owner")
+        code, out = D.manage_user("alice", "add", "carol", "owner")
+        self.assertEqual(code, 200, out)
+        u = D.load_users(self.path)["carol"]
+        self.assertTrue(D.verify_password(out["temp_password"], u["hash"]))
+        self.assertEqual((u["role"], u["must_change"], u["totp"]), ("owner", True, None))
+        self.assertEqual(D.manage_user("alice", "add", "carol")[0], 409)
+
+    def test_reset_role_totp_off_remove(self):
+        self.users(alice="owner", bob="user")
+        D.write_users(self.path, dict(D.load_users(self.path), bob=dict(D.load_users(self.path)["bob"], totp=RFC_SECRET)))
+        code, out = D.manage_user("alice", "reset", "bob")
+        self.assertEqual(code, 200)
+        self.assertTrue(D.verify_password(out["temp_password"], D.load_users(self.path)["bob"]["hash"]))
+        self.assertTrue(D.load_users(self.path)["bob"]["must_change"])
+        self.assertEqual(D.manage_user("alice", "totp_off", "bob")[0], 200)
+        self.assertIsNone(D.load_users(self.path)["bob"]["totp"])
+        self.assertEqual(D.manage_user("alice", "role", "bob", "owner")[0], 200)
+        self.assertEqual(D.load_users(self.path)["bob"]["role"], "owner")
+        self.assertEqual(D.manage_user("bob", "remove", "alice")[0], 200)  # bob is an owner now
+        self.assertEqual(list(D.load_users(self.path)), ["bob"])
+
+    def test_guards(self):
+        self.users(alice="owner", bob="user")
+        self.assertEqual(D.manage_user("alice", "role", "alice", "user")[0], 409)   # last owner
+        self.assertEqual(D.manage_user("alice", "remove", "alice")[0], 409)         # yourself
+        self.assertEqual(D.manage_user("alice", "reset", "alice")[0], 409)          # use change password
+        self.assertEqual(D.manage_user("alice", "remove", "ghost")[0], 404)
+        self.assertEqual(D.manage_user("alice", "add", "bad name")[0], 400)
+        self.assertEqual(D.manage_user("alice", "add", "carol", "admin")[0], 400)
+        self.assertEqual(D.manage_user("alice", "explode", "bob")[0], 400)
+        # with a second owner, an owner may step down
+        D.manage_user("alice", "role", "bob", "owner")
+        self.assertEqual(D.manage_user("alice", "role", "alice", "user")[0], 200)
+
+
 class Dashboard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.port = free_port()
-        cls.patch = mock.patch.object(D, "DASHBOARD_PORT", cls.port)
-        cls.patch.start()
+        cls.tmp = tempfile.TemporaryDirectory()
+        users_file = Path(cls.tmp.name) / "users.txt"
+        h = D.hash_password(PASSWORD)
+        D.write_users(users_file, {"admin": D.new_user(h, "owner"), "bob": D.new_user(h),
+                                   "carol": D.new_user(h), "dave": D.new_user(h)})
+        cls.patches = [mock.patch.object(D, "DASHBOARD_PORT", cls.port),
+                       mock.patch.object(D, "DASHBOARD_USERS_FILE", users_file),
+                       mock.patch.object(D, "DASHBOARD_JWT_KEY_FILE", Path(cls.tmp.name) / "jwt.key")]
         cls.dk = mock.Mock()
         cls.dk.containers.list.return_value = [runner_container("ldr-r-live")]
-        cls.patch_docker = mock.patch.object(D.docker, "from_env", return_value=cls.dk)
-        cls.patch_docker.start()
+        cls.patches.append(mock.patch.object(D.docker, "from_env", return_value=cls.dk))
+        for p in cls.patches:
+            p.start()
         fake = mock.Mock()
         fake.pending_deletes = deque()
         fake.snapshot = {"generated_at": time.time(), "repos": [{"repo": "o/r", "jobs": []}]}
@@ -393,73 +763,232 @@ class Dashboard(unittest.TestCase):
         wd.start()
         D.serve_dashboard(fake, wd)
         time.sleep(0.2)
+        cls.cookie = cls.login_cookie("admin", PASSWORD)
 
     @classmethod
     def tearDownClass(cls):
-        cls.patch.stop()
-        cls.patch_docker.stop()
+        for p in cls.patches:
+            p.stop()
+        cls.tmp.cleanup()
 
-    def csrf(self):
-        return json.loads(self.get("/api/status")[1])["csrf"]
+    # -- raw HTTP (no redirect following, any Host header) --
+    @classmethod
+    def req(cls, method, path, body=b"", headers=None, host=None, cookie=None):
+        h = {"Host": host or f"localhost:{cls.port}"}
+        if cookie:
+            h["Cookie"] = f"{D.TOKEN_COOKIE}={cookie}"
+        h.update(headers or {})
+        conn = http.client.HTTPConnection("127.0.0.1", cls.port, timeout=10)
+        try:
+            conn.request(method, path, body=body, headers=h)
+            r = conn.getresponse()
+            return r.status, r.read(), r.headers
+        finally:
+            conn.close()
 
-    def post(self, body, token=None, host=None, origin=None, ctype="application/json"):
-        headers = {"Host": host or f"localhost:{self.port}", "Content-Type": ctype}
+    @classmethod
+    def login(cls, user, password, origin=None, code=""):
+        h = {"Content-Type": "application/x-www-form-urlencoded"}
+        if origin:
+            h["Origin"] = origin
+        return cls.req("POST", "/login", urllib.parse.urlencode(
+            {"username": user, "password": password, "code": code}).encode(), h)
+
+    @staticmethod
+    def cookie_of(headers):
+        return headers["Set-Cookie"].split(";")[0].split("=", 1)[1]
+
+    @classmethod
+    def login_cookie(cls, user, password, code=""):
+        status, _, headers = cls.login(user, password, code=code)
+        assert status == 303 and headers["Location"] == "/", (status, headers)
+        return cls.cookie_of(headers)
+
+    def get(self, path, host=None, cookie="default"):
+        return self.req("GET", path, host=host, cookie=self.cookie if cookie == "default" else cookie)
+
+    def status(self, cookie="default"):
+        return json.loads(self.get("/api/status", cookie=cookie)[1])
+
+    def post(self, body, token=None, host=None, origin=None, ctype="application/json", cookie="default",
+             path="/api/kill", full=False):
+        headers = {"Content-Type": ctype}
         if token is not None:
             headers["X-CSRF-Token"] = token
         if origin:
             headers["Origin"] = origin
-        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/kill", method="POST",
-                                     data=json.dumps(body).encode(), headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=5) as r:
-                return r.status, json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read() or b"{}")
+        code, raw, h = self.req("POST", path, json.dumps(body).encode(), headers, host=host,
+                                cookie=self.cookie if cookie == "default" else cookie)
+        return (code, json.loads(raw or b"{}"), h) if full else (code, json.loads(raw or b"{}"))
+
+    def call(self, cookie, path, body):
+        """POST as the user with this cookie, with their CSRF token."""
+        return self.post(body, token=self.status(cookie)["csrf"], cookie=cookie, path=path, full=True)
+
+    # -- signed out --
+    def test_seeded_owner_must_change_default_password(self):
+        with mock.patch.object(D, "DASHBOARD_USERS_FILE", Path(self.tmp.name) / "empty" / "users.txt"):
+            self.assertTrue(D.seed_default_owner())
+            c = self.login_cookie("admin", "admin")
+            self.assertTrue(self.status(c)["must_change_password"])
+            self.assertEqual(self.get("/api/users", cookie=c)[0], 403)
+            code, _, headers = self.call(c, "/api/password", {"current": "admin", "new": "a real owner password"})
+            self.assertEqual(code, 200)
+            data = self.status(self.cookie_of(headers))
+            self.assertEqual((data["role"], data["must_change_password"]), ("owner", False))
+
+    def test_signed_out_is_sent_to_login(self):
+        code, _, headers = self.get("/", cookie=None)
+        self.assertEqual((code, headers["Location"]), (303, "/login"))
+        self.assertEqual(self.get("/api/status", cookie=None)[0], 401)
+        self.assertEqual(self.get("/api/status", cookie="forged.token.value")[0], 401)
+        self.assertEqual(self.post({"container": "ldr-r-live"}, token="x", cookie=None)[0], 401)
+
+    def test_tampered_token_rejected(self):
+        head, body, sig = self.cookie.split(".")
+        claims = json.loads(D._b64url_dec(body))
+        claims["sub"] = "bob"
+        forged = f"{head}.{D._b64url(json.dumps(claims).encode())}.{sig}"
+        self.assertEqual(self.get("/api/status", cookie=forged)[0], 401)
+
+    def test_login_page(self):
+        code, body, headers = self.get("/login", cookie=None)
+        self.assertEqual(code, 200)
+        self.assertIn(b'name="password"', body)
+        self.assertIn(b'class="msg hidden"', body)
+        self.assertIn("form-action 'self'", headers["Content-Security-Policy"])
+        self.assertIn(b"Wrong username", self.get("/login?e=bad", cookie=None)[1])
+        body = self.get("/login?e=<script>", cookie=None)[1]
+        self.assertNotIn(b"<script>", body.split(b"</style>")[1])
+        self.assertEqual(self.get("/login")[0], 303)   # already signed in
+
+    def test_login_wrong_password(self):
+        code, _, headers = self.login("bob", "wrong password")
+        self.assertEqual((code, headers["Location"]), (303, "/login?e=bad"))
+        self.assertIsNone(headers["Set-Cookie"])
+
+    def test_login_sets_strict_httponly_jwt_cookie(self):
+        code, _, headers = self.login("admin", PASSWORD, origin=f"http://localhost:{self.port}")
+        self.assertEqual(code, 303)
+        c = headers["Set-Cookie"]
+        for attr in ("HttpOnly", "SameSite=Strict", "Path=/", "Max-Age="):
+            self.assertIn(attr, c)
+        self.assertNotIn("Secure", c)
+        self.assertEqual(self.cookie_of(headers).count("."), 2)
+
+    def test_login_rejects_foreign_origin_and_host(self):
+        self.assertEqual(self.login("admin", PASSWORD, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.req("POST", "/login", b"username=admin", host="evil.example")[0], 403)
+
+    def test_logout_clears_cookie(self):
+        cookie = self.login_cookie("admin", PASSWORD)
+        self.assertEqual(self.post({}, token="wrong", cookie=cookie, path="/logout")[0], 403)
+        code, _, headers = self.call(cookie, "/logout", {})
+        self.assertEqual(code, 200)
+        self.assertIn("Max-Age=0", headers["Set-Cookie"])
+
+    # -- signed in --
+    def test_page_and_api(self):
+        code, body, headers = self.get("/")
+        self.assertEqual(code, 200)
+        self.assertIn(b"Local runners", body)
+        self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+        data = self.status()
+        self.assertTrue(data["watchdog_alive"])
+        self.assertEqual(data["repos"][0]["repo"], "o/r")
+        self.assertEqual((data["user"], data["role"], data["must_change_password"]), ("admin", "owner", False))
+
+    def test_csrf_token_is_per_sign_in(self):
+        other = self.login_cookie("bob", PASSWORD)
+        self.assertNotEqual(self.status()["csrf"], self.status(other)["csrf"])
+        self.assertEqual(self.post({"container": "ldr-r-live"}, token=self.status(other)["csrf"])[0], 403)
 
     def test_kill_requires_token(self):
         self.assertEqual(self.post({"container": "ldr-r-live"})[0], 403)
         self.assertEqual(self.post({"container": "ldr-r-live"}, token="wrong")[0], 403)
 
     def test_kill_rejects_foreign_origin_and_host(self):
-        t = self.csrf()
+        t = self.status()["csrf"]
         self.assertEqual(self.post({"container": "ldr-r-live"}, token=t, origin="https://evil.example")[0], 403)
         self.assertEqual(self.post({"container": "ldr-r-live"}, token=t, host="evil.example")[0], 403)
 
     def test_kill_requires_json(self):
-        self.assertEqual(self.post({"container": "ldr-r-live"}, token=self.csrf(), ctype="text/plain")[0], 415)
+        self.assertEqual(self.post({"container": "ldr-r-live"}, token=self.status()["csrf"], ctype="text/plain")[0], 415)
 
-    def test_kill_succeeds_with_token(self):
-        code, body = self.post({"container": "ldr-r-live"}, token=self.csrf(),
+    def test_kill_succeeds_with_token_and_records_user(self):
+        code, body = self.post({"container": "ldr-r-live"}, token=self.status()["csrf"],
                                origin=f"http://localhost:{self.port}")
         self.assertEqual(code, 200, body)
-        self.assertEqual(self.post({"container": "nope"}, token=self.csrf())[0], 404)
+        self.assertIn("by admin", D.EVENTS[0]["message"])
+        self.assertEqual(self.post({"container": "nope"}, token=self.status()["csrf"])[0], 404)
 
-    def get(self, path, host=None):
-        host = host or f"localhost:{self.port}"
-        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers={"Host": host})
-        try:
-            with urllib.request.urlopen(req, timeout=5) as r:
-                return r.status, r.read(), r.headers
-        except urllib.error.HTTPError as e:
-            return e.code, e.read(), e.headers
+    def test_change_password_end_to_end(self):
+        mine, elsewhere = self.login_cookie("carol", PASSWORD), self.login_cookie("carol", PASSWORD)
+        new = "carol's new long password"
+        self.assertEqual(self.call(mine, "/api/password", {"current": "wrong", "new": new})[0], 403)
+        code, body, headers = self.call(mine, "/api/password", {"current": PASSWORD, "new": new})
+        self.assertEqual(code, 200, body)
+        fresh = self.cookie_of(headers)                                        # this browser: new token
+        self.assertEqual(self.get("/api/status", cookie=fresh)[0], 200)
+        self.assertEqual(self.get("/api/status", cookie=mine)[0], 401)          # old tokens stop working
+        self.assertEqual(self.get("/api/status", cookie=elsewhere)[0], 401)
+        self.assertEqual(self.login("carol", PASSWORD)[2]["Location"], "/login?e=bad")
+        self.assertEqual(self.login("carol", new)[2]["Location"], "/")
 
-    def test_page_and_api(self):
-        code, body, headers = self.get("/")
+    def test_owner_adds_user_who_must_change_temporary_password(self):
+        code, out, _ = self.call(self.cookie, "/api/users", {"action": "add", "user": "erin", "role": "user"})
+        self.assertEqual(code, 200, out)
+        names = [u["name"] for u in json.loads(self.get("/api/users")[1])["users"]]
+        self.assertIn("erin", names)
+        temp = self.login_cookie("erin", out["temp_password"])
+        data = self.status(temp)
+        self.assertTrue(data["must_change_password"])
+        self.assertNotIn("repos", data)                                        # nothing else yet
+        self.assertEqual(self.call(temp, "/api/kill", {"container": "ldr-r-live"})[0], 403)
+        self.assertEqual(self.call(temp, "/api/totp/start", {})[0], 403)
+        code, _, headers = self.call(temp, "/api/password", {"current": out["temp_password"],
+                                                             "new": "erin's own password"})
         self.assertEqual(code, 200)
-        self.assertIn(b"Local runners", body)
-        self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
-        code, body, _ = self.get("/api/status")
+        data = self.status(self.cookie_of(headers))
+        self.assertFalse(data["must_change_password"])
+        self.assertIn("repos", data)
+
+    def test_users_api_is_owner_only(self):
+        bob = self.login_cookie("bob", PASSWORD)
+        self.assertEqual(self.get("/api/users", cookie=bob)[0], 403)
+        self.assertEqual(self.call(bob, "/api/users", {"action": "add", "user": "zed"})[0], 403)
+        self.assertEqual(self.post({"action": "add", "user": "zed"}, token="wrong", path="/api/users")[0], 403)
+
+    def test_owner_reset_signs_user_out(self):
+        dave = self.login_cookie("dave", PASSWORD)
+        code, out, _ = self.call(self.cookie, "/api/users", {"action": "reset", "user": "dave"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.get("/api/status", cookie=dave)[0], 401)
+        self.assertTrue(self.status(self.login_cookie("dave", out["temp_password"]))["must_change_password"])
+
+    def test_totp_setup_end_to_end(self):
+        code, out, _ = self.call(self.cookie, "/api/users", {"action": "add", "user": "tom"})
+        self.assertEqual(code, 200, out)
+        c = self.login_cookie("tom", out["temp_password"])
+        _, _, headers = self.call(c, "/api/password", {"current": out["temp_password"], "new": PASSWORD + "!"})
+        c = self.cookie_of(headers)
+        code, start, _ = self.call(c, "/api/totp/start", {})
         self.assertEqual(code, 200)
-        data = json.loads(body)
-        self.assertTrue(data["watchdog_alive"])
-        self.assertEqual(data["repos"][0]["repo"], "o/r")
+        secret = start["secret"].replace(" ", "")
+        step = now_step()
+        code, body, _ = self.call(c, "/api/totp/enable", {"password": PASSWORD + "!", "setup": start["setup"],
+                                                          "code": D.totp_code(secret, step)})
+        self.assertEqual(code, 200, body)
+        self.assertTrue(self.status(c)["totp"])
+        self.assertEqual(self.login("tom", PASSWORD + "!")[2]["Location"], "/login?e=bad")   # code needed now
+        self.assertEqual(self.login("tom", PASSWORD + "!", code=D.totp_code(secret, step + 1))[2]["Location"], "/")
 
     def test_foreign_host_rejected(self):
         self.assertEqual(self.get("/api/status", host="evil.example")[0], 403)
         self.assertEqual(self.get("/", host=f"attacker.test:{self.port}")[0], 403)
 
-    def test_health_and_404(self):
-        self.assertEqual(self.get("/healthz")[0], 200)
+    def test_health_needs_no_login_and_404(self):
+        self.assertEqual(self.get("/healthz", cookie=None)[0], 200)
         self.assertEqual(self.get("/nope")[0], 404)
 
 

@@ -16,6 +16,11 @@ Hard rule: never serve a public (or internal / unknown-visibility) repository.
 """
 from __future__ import annotations
 
+import base64
+import getpass
+import hashlib
+import hmac
+import html
 import logging
 import os
 import re
@@ -29,6 +34,7 @@ from datetime import datetime
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, quote
 
 import docker
 import requests
@@ -73,6 +79,16 @@ log = logging.getLogger("dispatcher")
 
 DASHBOARD_PORT = _env_int("DASHBOARD_PORT", 8080)
 WEB_DIR = Path(__file__).with_name("web")
+# Dashboard login: one "username:scrypt$...[:totp=BASE32]" line per user (see users_cli)
+DASHBOARD_USERS_FILE = Path(os.environ.get("DASHBOARD_USERS_FILE", "/run/secrets/dashboard/users.txt"))
+DASHBOARD_TOKEN_HOURS = float(os.environ.get("DASHBOARD_TOKEN_HOURS", "12"))
+# Seeded on first start when there are no users. Must be changed at first sign-in.
+DASHBOARD_DEFAULT_OWNER = os.environ.get("DASHBOARD_DEFAULT_OWNER", "admin").strip() or "admin"
+DASHBOARD_DEFAULT_PASSWORD = os.environ.get("DASHBOARD_DEFAULT_PASSWORD", "admin")
+# HS256 key that signs dashboard sign-in tokens (JWT); created on first start
+DASHBOARD_JWT_KEY_FILE = Path(os.environ.get("DASHBOARD_JWT_KEY_FILE", "/run/secrets/dashboard/jwt.key"))
+# Set to true only when the dashboard is served over HTTPS (e.g. behind a proxy)
+DASHBOARD_COOKIE_SECURE = os.environ.get("DASHBOARD_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
 # security-relevant events shown on the dashboard (deque.append is thread-safe)
 EVENTS: deque = deque(maxlen=50)
 
@@ -591,7 +607,7 @@ def job_record(j: dict, run: dict, full: str, owner: str) -> dict:
     }
 
 
-def force_kill_runner(dk, name: str, pending_deletes: deque) -> tuple[int, str]:
+def force_kill_runner(dk, name: str, pending_deletes: deque, user: str = "") -> tuple[int, str]:
     """Dashboard action: kill one RUNNING runner container started by this dispatcher.
     The job on GitHub then fails (runner lost); its registration is deleted by the main loop."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name or ""):
@@ -605,82 +621,742 @@ def force_kill_runner(dk, name: str, pending_deletes: deque) -> tuple[int, str]:
     kill_container(c)
     if rid:
         pending_deletes.append((owner, full, rid))
-    log.warning("dashboard: user force-killed runner %s (%s)", name, full)
-    add_event("warning", full, f"runner {name} force-killed from the dashboard; "
+    by = f" by {user}" if user else ""
+    log.warning("dashboard: runner %s (%s) force-killed%s", name, full, by)
+    add_event("warning", full, f"runner {name} force-killed{by} from the dashboard; "
                                f"GitHub will mark its job as failed")
     return 200, f"runner {name} killed"
+
+
+# ---- dashboard sign-in (username + password [+ TOTP], roles, stateless JWT) ---- #
+SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 14, 8, 1
+SCRYPT_MAXMEM = 64 * 1024 * 1024
+USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}")
+MIN_PASSWORD_LEN = 12
+MAX_PASSWORD_LEN = 1024
+LOGIN_MAX_FAILURES = 5          # per username, within LOGIN_WINDOW_SECONDS
+LOGIN_WINDOW_SECONDS = 900
+ROLES = ("owner", "user")       # owners can also manage users
+LOGIN_MESSAGES = {
+    "bad": "Wrong username, password or authenticator code.",
+    "locked": "Too many failed sign-in attempts. Wait 15 minutes and try again.",
+    "nousers": "No dashboard users are set up yet. Add the first one (the owner) with the "
+               "add-user command (see the README).",
+    "out": "You are signed out.",
+    "expired": "Your sign-in ended. Sign in again.",
+}
+
+
+def hash_password(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode(), salt=salt, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P,
+                        maxmem=SCRYPT_MAXMEM, dklen=32)
+    b64 = lambda b: base64.b64encode(b).decode()
+    return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${b64(salt)}${b64(dk)}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, n, r, p, salt, want = stored.split("$")
+        if algo != "scrypt":
+            return False
+        want_b = base64.b64decode(want, validate=True)
+        got = hashlib.scrypt(password.encode(), salt=base64.b64decode(salt, validate=True),
+                             n=int(n), r=int(r), p=int(p), maxmem=SCRYPT_MAXMEM, dklen=len(want_b) or 32)
+        return secrets.compare_digest(got, want_b)
+    except (ValueError, TypeError, OverflowError):  # malformed line or cost too high
+        return False
+
+
+_DUMMY_HASH: list[str] = []
+
+
+def dummy_hash() -> str:
+    """Checked for unknown usernames, so they take as long as known ones."""
+    if not _DUMMY_HASH:
+        _DUMMY_HASH.append(hash_password(secrets.token_urlsafe(16)))
+    return _DUMMY_HASH[0]
+
+
+def temp_password() -> str:
+    return secrets.token_urlsafe(12)  # 16 characters
+
+
+def password_problem(new: str, current: str | None = None) -> str | None:
+    if len(new) < MIN_PASSWORD_LEN or len(new) > MAX_PASSWORD_LEN:
+        return f"Use at least {MIN_PASSWORD_LEN} characters."
+    if current is not None and new == current:
+        return "Choose a password different from the current one."
+    return None
+
+
+def new_user(hashed: str, role: str = "user", must_change: bool = False) -> dict:
+    return {"hash": hashed, "totp": None, "role": role, "must_change": must_change}
+
+
+def load_users(path: Path | None = None) -> dict[str, dict]:
+    """Read "name:scrypt$...[:totp=BASE32][:role=owner][:change=1]" lines into
+    {name: {hash, totp, role, must_change}}. Blank lines and # comments are skipped.
+    Read on every request, so changes made with the commands apply at once."""
+    path = path or DASHBOARD_USERS_FILE
+    users: dict[str, dict] = {}
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (FileNotFoundError, IsADirectoryError, PermissionError):
+        return users
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        user, _, rest = line.partition(":")
+        h, *extra = rest.split(":")
+        opts = dict(e.partition("=")[::2] for e in extra)
+        totp, role = opts.get("totp") or None, opts.get("role", "user")
+        if (not USERNAME_RE.fullmatch(user) or not h.startswith("scrypt$") or role not in ROLES
+                or (totp is not None and not totp_valid_secret(totp))):
+            log.warning("dashboard: ignoring malformed line %d in %s", n, path)
+            continue
+        users[user] = {"hash": h, "totp": totp, "role": role, "must_change": opts.get("change") == "1"}
+    return users
+
+
+def write_users(path: Path, users: dict[str, dict]) -> None:
+    lines = ["# Dashboard users: name:password-hash[:totp=secret][:role=owner][:change=1]",
+             "# Manage in the dashboard (owners) or with: python /app/dispatcher.py <command> (see README)"]
+    for user, u in users.items():
+        line = f"{user}:{u['hash']}"
+        if u.get("totp"):
+            line += f":totp={u['totp']}"
+        if u.get("role") == "owner":
+            line += ":role=owner"
+        if u.get("must_change"):
+            line += ":change=1"
+        lines.append(line)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def seed_default_owner() -> bool:
+    """First start: with no users at all, create the default owner (DASHBOARD_DEFAULT_OWNER /
+    DASHBOARD_DEFAULT_PASSWORD), who must choose a new password at first sign-in."""
+    with USERS_LOCK:
+        if load_users():
+            return False
+        name, password = DASHBOARD_DEFAULT_OWNER, DASHBOARD_DEFAULT_PASSWORD
+        if not USERNAME_RE.fullmatch(name) or not password:
+            log.error("dashboard: DASHBOARD_DEFAULT_OWNER / DASHBOARD_DEFAULT_PASSWORD invalid; "
+                      "no default owner created")
+            return False
+        try:
+            write_users(DASHBOARD_USERS_FILE, {name: new_user(hash_password(password), "owner", must_change=True)})
+        except OSError as e:
+            log.error("dashboard: can't create the default owner in %s: %s", DASHBOARD_USERS_FILE, e)
+            return False
+    log.warning("dashboard: created the default owner %r with the default password. Sign in at "
+                "http://localhost:%d now and choose a new password.", name, DASHBOARD_PORT)
+    add_event("warning", "dashboard", f"default owner {name} created; its password must be changed at first sign-in")
+    return True
+
+
+def owners(users: dict[str, dict]) -> list[str]:
+    return [n for n, u in users.items() if u["role"] == "owner"]
+
+
+class UsersFileError(Exception):
+    pass
+
+
+class ActionError(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+USERS_LOCK = threading.Lock()   # serializes dashboard writes to the users file
+
+
+def update_users(change):
+    """Load the users file, let change(users) edit it in place, write it back.
+    change may raise ActionError to refuse; its return value is passed through."""
+    with USERS_LOCK:
+        users = load_users()
+        result = change(users)
+        try:
+            write_users(DASHBOARD_USERS_FILE, users)
+        except OSError as e:
+            log.error("dashboard: can't write %s: %s", DASHBOARD_USERS_FILE, e)
+            raise UsersFileError(
+                "Can't save: the users file isn't writable by the dispatcher (is the "
+                "secrets/dashboard mount read-only?). Use the commands in the README instead.") from e
+        return result
+
+
+# ---- TOTP (RFC 6238: 30 s steps, 6 digits, SHA-1, as authenticator apps expect) ---- #
+TOTP_STEP, TOTP_DIGITS, TOTP_SKEW = 30, 6, 1   # accept one step either side (clock drift)
+TOTP_SETUP_SECONDS = 600                         # time to finish setting up the app
+
+
+def totp_new_secret() -> str:
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+
+
+def totp_valid_secret(secret: str) -> bool:
+    try:
+        return len(_totp_key(secret)) >= 10
+    except ValueError:
+        return False
+
+
+def _totp_key(secret: str) -> bytes:
+    s = secret.strip().replace(" ", "").upper()
+    return base64.b32decode(s + "=" * (-len(s) % 8))
+
+
+def totp_code(secret: str, counter: int) -> str:
+    mac = hmac.new(_totp_key(secret), counter.to_bytes(8, "big"), hashlib.sha1).digest()
+    o = mac[-1] & 0x0F
+    return f"{(int.from_bytes(mac[o:o + 4], 'big') & 0x7FFFFFFF) % 10 ** TOTP_DIGITS:0{TOTP_DIGITS}d}"
+
+
+def totp_match(secret: str, code: str, now: float | None = None) -> int | None:
+    """Returns the matching time step, or None. Callers reject steps already used (replay)."""
+    code = (code or "").strip().replace(" ", "")
+    if not re.fullmatch(rf"\d{{{TOTP_DIGITS}}}", code):
+        return None
+    step = int((now if now is not None else time.time()) // TOTP_STEP)
+    for c in range(step - TOTP_SKEW, step + TOTP_SKEW + 1):
+        if hmac.compare_digest(totp_code(secret, c), code):
+            return c
+    return None
+
+
+def totp_uri(user: str, secret: str) -> str:
+    issuer = "Local runners"
+    return (f"otpauth://totp/{quote(issuer)}:{quote(user)}?secret={secret}&issuer={quote(issuer)}"
+            f"&algorithm=SHA1&digits={TOTP_DIGITS}&period={TOTP_STEP}")
+
+
+def totp_display(secret: str) -> str:
+    return " ".join(secret[i:i + 4] for i in range(0, len(secret), 4))
+
+
+# ---- JWT (HS256) sign-in tokens: no server-side sessions ------------------- #
+TOKEN_COOKIE = "ldr_token"
+_JWT_HEADER = {"alg": "HS256", "typ": "JWT"}
+
+
+def _b64url(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def _b64url_dec(s: str) -> bytes:
+    if not re.fullmatch(r"[A-Za-z0-9_-]*", s):
+        raise ValueError("not base64url")
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def jwt_encode(claims: dict, key: bytes) -> str:
+    head = _b64url(json.dumps(_JWT_HEADER, separators=(",", ":")).encode())
+    body = _b64url(json.dumps(claims, separators=(",", ":")).encode())
+    sig = hmac.new(key, f"{head}.{body}".encode(), hashlib.sha256).digest()
+    return f"{head}.{body}.{_b64url(sig)}"
+
+
+def jwt_decode(token: str | None, key: bytes, use: str, now: float | None = None) -> dict | None:
+    """Verified, unexpired claims, or None. Only HS256 is accepted (never "none" or another
+    algorithm), and "use" must match, so e.g. a TOTP-setup token can't sign anyone in."""
+    try:
+        head, body, sig = (token or "").split(".")
+        if json.loads(_b64url_dec(head)) != _JWT_HEADER:
+            return None
+        want = hmac.new(key, f"{head}.{body}".encode(), hashlib.sha256).digest()
+        if not hmac.compare_digest(want, _b64url_dec(sig)):
+            return None
+        claims = json.loads(_b64url_dec(body))
+    except (ValueError, TypeError):  # bad split, base64 or JSON
+        return None
+    exp = claims.get("exp") if isinstance(claims, dict) else None
+    if claims is None or not isinstance(claims, dict) or claims.get("use") != use:
+        return None
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return None
+    return claims if exp > (time.time() if now is None else now) else None
+
+
+def password_version(hashed: str) -> str:
+    """Short fingerprint of a stored password hash. Sign-in tokens carry it, so changing or
+    resetting a password (or removing the user) makes all older tokens invalid at once."""
+    return hashlib.sha256(hashed.encode()).hexdigest()[:16]
+
+
+def issue_login_token(key: bytes, user: str, hashed: str, ttl: float, now: float | None = None) -> str:
+    now = int(time.time() if now is None else now)
+    return jwt_encode({"use": "login", "sub": user, "pwv": password_version(hashed),
+                       "iat": now, "exp": now + int(ttl), "jti": secrets.token_urlsafe(12)}, key)
+
+
+def check_login_token(key: bytes, token: str | None, users: dict[str, dict]) -> dict | None:
+    """Claims of a valid sign-in token whose user still exists with the same password."""
+    c = jwt_decode(token, key, "login")
+    if not c or not isinstance(c.get("sub"), str) or not isinstance(c.get("jti"), str):
+        return None
+    u = users.get(c["sub"])
+    if not u or not hmac.compare_digest(str(c.get("pwv", "")), password_version(u["hash"])):
+        return None
+    return c
+
+
+def csrf_for(key: bytes, claims: dict) -> str:
+    """CSRF token derived from one sign-in token. Page scripts get it from /api/status (the
+    token cookie itself is HttpOnly); other websites can't read it."""
+    return _b64url(hmac.new(key, f"csrf:{claims['jti']}".encode(), hashlib.sha256).digest())
+
+
+def load_or_create_jwt_key(path: Path | None = None) -> bytes:
+    """The HS256 signing key, kept next to the users file so sign-ins survive restarts.
+    Deleting it (and restarting) signs everyone out."""
+    path = path or DASHBOARD_JWT_KEY_FILE
+    try:
+        key = base64.b64decode(path.read_text(encoding="utf-8").strip(), validate=True)
+        if len(key) >= 32:
+            return key
+        log.warning("dashboard: signing key in %s is too short; making a new one", path)
+    except FileNotFoundError:
+        pass
+    except (ValueError, OSError) as e:
+        log.warning("dashboard: can't read signing key %s (%s); making a new one", path, e)
+    key = secrets.token_bytes(32)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(base64.b64encode(key).decode() + "\n", encoding="utf-8")
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+        log.info("dashboard: created token signing key %s", path)
+    except OSError as e:
+        log.warning("dashboard: can't save signing key to %s (%s); everyone is signed out "
+                    "when the dispatcher restarts", path, e)
+    return key
+
+
+class LoginGuard:
+    """The only sign-in state kept in memory: failed-attempt counters (lockout) and the
+    TOTP time steps already used (no replay). Sign-ins themselves are JWTs."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.failures: dict[str, deque] = defaultdict(deque)
+        self.totp_last: dict[str, int] = {}
+
+    def locked_out(self, key: str, now: float | None = None) -> bool:
+        now = now or time.time()
+        with self.lock:
+            q = self.failures[key]
+            while q and q[0] < now - LOGIN_WINDOW_SECONDS:
+                q.popleft()
+            if not q:
+                self.failures.pop(key, None)
+            return len(q) >= LOGIN_MAX_FAILURES
+
+    def record_failure(self, key: str, now: float | None = None) -> None:
+        with self.lock:
+            self.failures[key].append(now or time.time())
+
+    def clear_failures(self, key: str) -> None:
+        with self.lock:
+            self.failures.pop(key, None)
+
+    def use_totp_step(self, user: str, step: int) -> bool:
+        """Accept each TOTP step once per user, so a seen code can't be replayed."""
+        with self.lock:
+            if step <= self.totp_last.get(user, -1):
+                return False
+            self.totp_last[user] = step
+            return True
+
+
+def check_login(guard: LoginGuard, users: dict[str, dict], user: str, password: str,
+                code: str = "") -> str:
+    """Returns "ok", "bad", "locked" or "nousers". A user with TOTP also needs a valid,
+    unused code; any wrong part gives the same "bad" so nothing is revealed."""
+    if not users:
+        return "nousers"
+    key = user if user in users else "*unknown*"   # unknown names share one bucket
+    if guard.locked_out(key):
+        return "locked"
+    u = users.get(user)
+    ok = verify_password(password, u["hash"] if u else dummy_hash()) and u is not None
+    if ok and u.get("totp"):
+        step = totp_match(u["totp"], code)
+        ok = step is not None and guard.use_totp_step(user, step)
+    if ok:
+        guard.clear_failures(key)
+        return "ok"
+    guard.record_failure(key)
+    return "bad"
+
+
+def _check_own_password(guard: LoginGuard, user: str, password: str) -> dict:
+    """Re-check the signed-in user's password before a sensitive change. Wrong
+    passwords count toward the same lockout as failed sign-ins."""
+    if guard.locked_out(user):
+        raise ActionError(429, "Too many wrong passwords. Wait 15 minutes and try again.")
+    u = load_users().get(user)
+    if not u:
+        raise ActionError(403, "Your user no longer exists.")
+    if not verify_password(password, u["hash"]):
+        guard.record_failure(user)
+        raise ActionError(403, "The password is wrong.")
+    return u
+
+
+def change_password(guard: LoginGuard, user: str, current: str, new: str) -> tuple[int, str, str | None]:
+    """Dashboard: a signed-in user changes their own password (also ends a forced change).
+    Returns (status, message, new password hash). All older sign-in tokens stop working;
+    the caller gives this browser a fresh one from the new hash."""
+    try:
+        _check_own_password(guard, user, current)
+        problem = password_problem(new, current)
+        if problem:
+            raise ActionError(400, problem)
+        hashed = hash_password(new)
+
+        def change(users):
+            if user not in users:
+                raise ActionError(403, "Your user no longer exists.")
+            users[user].update(hash=hashed, must_change=False)   # TOTP and role are kept
+        update_users(change)
+    except ActionError as e:
+        return e.code, e.message, None
+    except UsersFileError as e:
+        return 500, str(e), None
+    guard.clear_failures(user)
+    log.info("dashboard: %s changed their password", user)
+    return 200, "Password changed. Your other signed-in browsers were signed out.", hashed
+
+
+def totp_start(key: bytes, user: str) -> dict:
+    """Dashboard: a new TOTP secret, plus a short-lived signed setup token carrying it,
+    which totp_enable needs back (so nothing is stored until the user confirms)."""
+    secret = totp_new_secret()
+    now = int(time.time())
+    setup = jwt_encode({"use": "totp-setup", "sub": user, "secret": secret,
+                        "iat": now, "exp": now + TOTP_SETUP_SECONDS}, key)
+    return {"secret": totp_display(secret), "uri": totp_uri(user, secret), "setup": setup}
+
+
+def totp_enable(guard: LoginGuard, key: bytes, user: str, password: str, code: str,
+                setup: str) -> tuple[int, str]:
+    try:
+        _check_own_password(guard, user, password)
+        c = jwt_decode(setup, key, "totp-setup")
+        if not c or c.get("sub") != user or not totp_valid_secret(str(c.get("secret", ""))):
+            raise ActionError(400, "The setup expired. Start it again.")
+        secret = c["secret"]
+        step = totp_match(secret, code)
+        if step is None:
+            raise ActionError(400, "That code doesn't match. Check the phone's clock and try again.")
+
+        def change(users):
+            if user not in users:
+                raise ActionError(403, "Your user no longer exists.")
+            users[user]["totp"] = secret
+        update_users(change)
+    except ActionError as e:
+        return e.code, e.message
+    except UsersFileError as e:
+        return 500, str(e)
+    guard.clear_failures(user)
+    guard.use_totp_step(user, step)
+    log.info("dashboard: %s turned on TOTP", user)
+    add_event("info", "dashboard", f"{user} turned on two-factor sign-in")
+    return 200, "Two-factor sign-in is on. You'll need the app's code from now on."
+
+
+def totp_disable(guard: LoginGuard, user: str, password: str, code: str) -> tuple[int, str]:
+    try:
+        u = _check_own_password(guard, user, password)
+        if not u.get("totp"):
+            raise ActionError(400, "Two-factor sign-in is already off.")
+        step = totp_match(u["totp"], code)
+        if step is None or not guard.use_totp_step(user, step):
+            guard.record_failure(user)
+            raise ActionError(403, "That code doesn't match.")
+
+        def change(users):
+            if user in users:
+                users[user]["totp"] = None
+        update_users(change)
+    except ActionError as e:
+        return e.code, e.message
+    except UsersFileError as e:
+        return 500, str(e)
+    guard.clear_failures(user)
+    log.info("dashboard: %s turned off TOTP", user)
+    add_event("warning", "dashboard", f"{user} turned off two-factor sign-in")
+    return 200, "Two-factor sign-in is off."
+
+
+def list_users_public(users: dict[str, dict]) -> list[dict]:
+    return [{"name": n, "role": u["role"], "totp": bool(u.get("totp")), "must_change": u["must_change"]}
+            for n, u in users.items()]
+
+
+def manage_user(actor: str, action: str, name: str, role: str = "user") -> tuple[int, dict]:
+    """Dashboard, owners only: add | reset | role | totp_off | remove another user.
+    add and reset return a one-time temporary password the user must change at sign-in."""
+    if not USERNAME_RE.fullmatch(name or ""):
+        return 400, {"message": "Username: letters, digits and . _ @ - only, max 64."}
+    if role not in ROLES:
+        return 400, {"message": "Role must be owner or user."}
+    if action not in ("add", "reset", "role", "totp_off", "remove"):
+        return 400, {"message": "Unknown action."}
+    temp = temp_password() if action in ("add", "reset") else None
+    hashed = hash_password(temp) if temp else None
+
+    def change(users):
+        me = users.get(actor)
+        if not me or me["role"] != "owner":
+            raise ActionError(403, "Only owners can manage users.")
+        if action == "add":
+            if name in users:
+                raise ActionError(409, f"{name} already exists.")
+            users[name] = new_user(hashed, role, must_change=True)
+            return f"added {name} ({role})"
+        if name not in users:
+            raise ActionError(404, f"No user {name}.")
+        u = users[name]
+        if action == "reset":
+            if name == actor:
+                raise ActionError(409, "Use Change password for your own password.")
+            u.update(hash=hashed, must_change=True)
+            return f"reset the password of {name}"
+        if action == "totp_off":
+            u["totp"] = None
+            return f"turned off two-factor sign-in for {name}"
+        if action == "role":
+            if u["role"] == "owner" and role != "owner" and len(owners(users)) == 1:
+                raise ActionError(409, "There must be at least one owner.")
+            u["role"] = role
+            return f"made {name} {'an owner' if role == 'owner' else 'a user'}"
+        if name == actor:
+            raise ActionError(409, "You can't remove yourself. Ask another owner.")
+        del users[name]
+        return f"removed {name}"
+
+    try:
+        msg = update_users(change)
+    except ActionError as e:
+        return e.code, {"message": e.message}
+    except UsersFileError as e:
+        return 500, {"message": str(e)}
+    log.warning("dashboard: %s %s", actor, msg)
+    add_event("info", "dashboard", f"{actor} {msg}")
+    out = {"message": msg[0].upper() + msg[1:] + "."}
+    if temp:
+        out["temp_password"] = temp
+    return 200, out
 
 
 def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
     allowed_hosts = {f"localhost:{DASHBOARD_PORT}", f"127.0.0.1:{DASHBOARD_PORT}",
                      "localhost", "127.0.0.1"}
     allowed_hosts |= {h.strip() for h in os.environ.get("DASHBOARD_ALLOWED_HOSTS", "").split(",") if h.strip()}
-    allowed_origins = {f"http://{h}" for h in allowed_hosts}
-    # Per-process token for the kill action. Only same-origin pages can read it from
-    # /api/status (no CORS headers are ever sent), so other websites can't use it.
-    csrf_token = secrets.token_urlsafe(32)
+    allowed_origins = {f"{scheme}://{h}" for h in allowed_hosts for scheme in ("http", "https")}
+    jwt_key = load_or_create_jwt_key()
+    ttl = DASHBOARD_TOKEN_HOURS * 3600
+    guard = LoginGuard()
     docker_client = {}
+    seed_default_owner()
+    startup_users = load_users()
+    if not startup_users:
+        log.warning("dashboard: no users in %s, so nobody can sign in. Add the first one "
+                    "(the owner) with: python /app/dispatcher.py add-user <name> (see README)",
+                    DASHBOARD_USERS_FILE)
+    elif not owners(startup_users):
+        log.warning("dashboard: no user is an owner, so nobody can manage users in the dashboard. "
+                    "Fix with: python /app/dispatcher.py set-role <name> owner")
 
     def dk():
         if "c" not in docker_client:  # own client: don't share the main loop's
             docker_client["c"] = docker.from_env()
         return docker_client["c"]
 
+    def cookie(value: str, max_age: int) -> str:
+        c = f"{TOKEN_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+        return c + "; Secure" if DASHBOARD_COOKIE_SECURE else c
+
+    # JSON POST endpoints -> allowed while the user still has to replace a temporary password?
+    JSON_POSTS = {"/api/kill": False, "/api/password": True, "/api/totp/start": False,
+                  "/api/totp/enable": False, "/api/totp/disable": False, "/api/users": False}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # keep dispatcher logs clean
             pass
 
-        def _send(self, code: int, body: bytes, ctype: str) -> None:
+        def _send(self, code: int, body: bytes, ctype: str, headers: dict | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "same-origin")
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; script-src 'self' 'unsafe-inline'; "
-                             "style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:")
+                             "style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+                             "form-action 'self'; frame-ancestors 'none'")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
+        def _json(self, code: int, obj: dict, headers: dict | None = None) -> None:
+            self._send(code, json.dumps(obj).encode(), "application/json", headers)
+
+        def _redirect(self, location: str, headers: dict | None = None) -> None:
+            self._send(303, b"", "text/plain", dict(headers or {}, Location=location))
+
+        def _token(self) -> str | None:
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == TOKEN_COOKIE:
+                    return v
+            return None
+
+        def _auth(self):
+            """(token claims, user record) for a valid sign-in token, else (None, None)."""
+            users = load_users()
+            c = check_login_token(jwt_key, self._token(), users)
+            return (c, users[c["sub"]]) if c else (None, None)
+
+        def _body(self, limit: int) -> bytes | None:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return None
+            if length <= 0 or length > limit:
+                return None
+            return self.rfile.read(length)
+
         def do_POST(self):
             if (self.headers.get("Host") or "").lower() not in allowed_hosts:
-                return self._send(403, b'{"message": "forbidden host"}', "application/json")
-            if self.path.split("?", 1)[0] != "/api/kill":
-                return self._send(404, b'{"message": "not found"}', "application/json")
+                return self._json(403, {"message": "forbidden host"})
             origin = (self.headers.get("Origin") or "").lower()
             if origin and origin not in allowed_origins:
-                return self._send(403, b'{"message": "forbidden origin"}', "application/json")
-            if not secrets.compare_digest(self.headers.get("X-CSRF-Token") or "", csrf_token):
-                return self._send(403, b'{"message": "missing or invalid token"}', "application/json")
+                return self._json(403, {"message": "forbidden origin"})
+            path = self.path.split("?", 1)[0]
+            if path == "/login":
+                return self._login()
+            if path != "/logout" and path not in JSON_POSTS:
+                return self._json(404, {"message": "not found"})
+            c, u = self._auth()
+            if not c:
+                return self._json(401, {"message": "sign in first"})
+            if not secrets.compare_digest(self.headers.get("X-CSRF-Token") or "", csrf_for(jwt_key, c)):
+                return self._json(403, {"message": "missing or invalid token"})
+            user = c["sub"]
+            if path == "/logout":
+                log.info("dashboard: %s signed out", user)
+                return self._json(200, {"message": "signed out"}, {"Set-Cookie": cookie("", 0)})
+            if u["must_change"] and not JSON_POSTS[path]:
+                return self._json(403, {"message": "Change your password first."})
             if not (self.headers.get("Content-Type") or "").startswith("application/json"):
-                return self._send(415, b'{"message": "expected JSON"}', "application/json")
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > 2048:
-                return self._send(400, b'{"message": "bad body"}', "application/json")
+                return self._json(415, {"message": "expected JSON"})
+            raw = self._body(4096)
             try:
-                body = json.loads(self.rfile.read(length))
-                name = body.get("container", "") if isinstance(body, dict) else ""
-                code, msg = force_kill_runner(dk(), name, d.pending_deletes)
+                body = json.loads(raw) if raw is not None else None
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                return self._json(400, {"message": "bad body"})
+            arg = lambda k: str(body.get(k) or "")
+            if path == "/api/password":
+                code, msg, hashed = change_password(guard, user, arg("current"), arg("new"))
+                headers = {"Set-Cookie": cookie(issue_login_token(jwt_key, user, hashed, ttl), int(ttl))} if hashed else None
+                return self._json(code, {"message": msg}, headers)
+            if path == "/api/totp/start":
+                return self._json(200, totp_start(jwt_key, user))
+            if path == "/api/totp/enable":
+                code, msg = totp_enable(guard, jwt_key, user, arg("password"), arg("code"), arg("setup"))
+                return self._json(code, {"message": msg})
+            if path == "/api/totp/disable":
+                code, msg = totp_disable(guard, user, arg("password"), arg("code"))
+                return self._json(code, {"message": msg})
+            if path == "/api/users":
+                code, out = manage_user(user, arg("action"), arg("user"), arg("role") or "user")
+                return self._json(code, out)
+            try:
+                code, msg = force_kill_runner(dk(), arg("container"), d.pending_deletes, user)
             except Exception as e:
                 log.exception("dashboard kill failed")
                 code, msg = 500, f"kill failed: {e}"
-            self._send(code, json.dumps({"message": msg}).encode(), "application/json")
+            self._json(code, {"message": msg})
+
+        def _login(self):
+            if not (self.headers.get("Content-Type") or "").startswith("application/x-www-form-urlencoded"):
+                return self._redirect("/login?e=bad")
+            raw = self._body(4096)
+            form = parse_qs(raw.decode("utf-8", "replace")) if raw else {}
+            user = (form.get("username") or [""])[0].strip()
+            password = (form.get("password") or [""])[0]
+            code = (form.get("code") or [""])[0]
+            users = load_users()
+            result = check_login(guard, users, user, password, code)
+            if result != "ok":
+                if result in ("bad", "locked"):
+                    log.warning("dashboard: failed sign-in for %r (%s)", user[:64], result)
+                return self._redirect(f"/login?e={result}")
+            log.info("dashboard: %s signed in", user)
+            token = issue_login_token(jwt_key, user, users[user]["hash"], ttl)
+            self._redirect("/", {"Set-Cookie": cookie(token, int(ttl))})
 
         def do_GET(self):
             # Host check blocks DNS-rebinding pages from reading the API.
             if (self.headers.get("Host") or "").lower() not in allowed_hosts:
                 return self._send(403, b"forbidden host", "text/plain")
-            path = self.path.split("?", 1)[0]
-            if path in ("/", "/index.html"):
-                return self._send(200, (WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
-            if path == "/api/status":
-                snap = dict(d.snapshot, now=time.time(), watchdog_alive=wd.is_alive(), csrf=csrf_token)
-                return self._send(200, json.dumps(snap).encode(), "application/json")
-            if path == "/healthz":
+            path, _, query = self.path.partition("?")
+            if path == "/healthz":  # no sign-in: used by the Docker health check
                 ok = wd.is_alive() and time.time() - d.snapshot.get("generated_at", 0) < POLL_SECONDS * 4 + 120
                 return self._send(200 if ok else 503, b"ok" if ok else b"stale", "text/plain")
-            self._send(404, b"not found", "text/plain")
+            c, u = self._auth()
+            if path == "/login":
+                if c:
+                    return self._redirect("/")
+                key = (parse_qs(query).get("e") or [""])[0]
+                if not load_users():
+                    key = "nousers"
+                msg = LOGIN_MESSAGES.get(key, "")
+                page = (WEB_DIR / "login.html").read_text(encoding="utf-8")
+                page = page.replace("{{message}}", html.escape(msg)).replace(
+                    "{{message_class}}", "msg" if msg else "msg hidden")
+                return self._send(200, page.encode(), "text/html; charset=utf-8")
+            if path in ("/", "/index.html"):
+                if not c:
+                    return self._redirect("/login")
+                return self._send(200, (WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
+            if path not in ("/api/status", "/api/users"):
+                return self._send(404, b"not found", "text/plain")
+            if not c:
+                return self._json(401, {"message": "sign in first"})
+            me = {"user": c["sub"], "role": u["role"], "totp": bool(u.get("totp")),
+                  "must_change_password": u["must_change"], "csrf": csrf_for(jwt_key, c),
+                  "signed_in_until": c["exp"]}
+            if path == "/api/users":
+                if u["role"] != "owner" or u["must_change"]:
+                    return self._json(403, {"message": "Only owners can manage users."})
+                return self._json(200, {"users": list_users_public(load_users())})
+            if u["must_change"]:  # nothing else until the temporary password is replaced
+                return self._json(200, dict(me, now=time.time()))
+            snap = dict(d.snapshot, now=time.time(), watchdog_alive=wd.is_alive(), **me)
+            self._send(200, json.dumps(snap).encode(), "application/json")
 
     srv = ThreadingHTTPServer(("0.0.0.0", DASHBOARD_PORT), Handler)
     srv.daemon_threads = True
@@ -688,9 +1364,99 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
     log.info("dashboard listening on port %d (published on 127.0.0.1 only)", DASHBOARD_PORT)
 
 
+def _ask_password() -> str | None:
+    pw = getpass.getpass("New password: ")
+    problem = password_problem(pw)
+    if problem:
+        print(problem, file=sys.stderr)
+        return None
+    if pw != getpass.getpass("Repeat password: "):
+        print("Passwords don't match.", file=sys.stderr)
+        return None
+    return pw
+
+
+def users_cli(cmd: str, args: list[str]) -> int:
+    """Manage dashboard users in DASHBOARD_USERS_FILE (changes apply without a restart):
+      add-user <name>              add a user (the first one becomes the owner), or set a
+                                   new password for an existing one; either way the user
+                                   must choose their own password at the next sign-in
+      remove-user <name>           delete a user
+      set-role <name> owner|user   make a user an owner, or a normal user
+      enable-totp <name>           set up (or replace) an authenticator app for a user
+      disable-totp <name>          turn the authenticator code off for a user
+      list-users                   show users, roles and whether TOTP is on"""
+    path = DASHBOARD_USERS_FILE
+    users = load_users(path)
+    if cmd == "list-users":
+        for user, u in users.items():
+            print(f"{user}\t{u['role']}\tTOTP {'on' if u.get('totp') else 'off'}"
+                  + ("\tmust change password" if u["must_change"] else ""))
+        if not users:
+            print(f"no users in {path}")
+        return 0
+    user = args[0] if args else input("Username: ").strip()
+    if not USERNAME_RE.fullmatch(user):
+        print("Username: letters, digits and . _ @ - only, max 64.", file=sys.stderr)
+        return 2
+    if cmd != "add-user" and user not in users:
+        print(f"No user {user} in {path}.", file=sys.stderr)
+        return 1
+    if cmd == "add-user":
+        pw = _ask_password()
+        if pw is None:
+            return 2
+        # Passwords set here are temporary: the user picks their own at the next sign-in.
+        if user in users:
+            users[user].update(hash=hash_password(pw), must_change=True)
+            print(f"Set a new password for {user}; their browsers are signed out, and they must "
+                  "choose their own password at the next sign-in.")
+        else:
+            role = "user" if users else "owner"
+            users[user] = new_user(hash_password(pw), role, must_change=True)
+            print(f"Added {user} ({role}). They must choose their own password at the first sign-in.")
+        write_users(path, users)
+    elif cmd == "remove-user":
+        del users[user]
+        write_users(path, users)
+        print(f"Removed {user}; their browsers are signed out.")
+    elif cmd == "set-role":
+        role = args[1] if len(args) > 1 else ""
+        if role not in ROLES:
+            print("Role must be owner or user.", file=sys.stderr)
+            return 2
+        users[user]["role"] = role
+        write_users(path, users)
+        print(f"{user} is now {'an owner' if role == 'owner' else 'a user'}.")
+    elif cmd == "enable-totp":
+        secret = totp_new_secret()
+        print("Add this to your authenticator app (Google Authenticator, 1Password, Authy, ...):")
+        print(f"  Setup key (enter manually, time-based): {totp_display(secret)}")
+        print(f"  Or as a link / QR content: {totp_uri(user, secret)}")
+        for _ in range(3):
+            if totp_match(secret, input("Code shown by the app, to confirm: ")) is not None:
+                users[user]["totp"] = secret
+                write_users(path, users)
+                print(f"TOTP is on for {user}. Sign-in now also needs the app's code.")
+                return 0
+            print("That code doesn't match. Check the phone's clock and try again.")
+        print("TOTP not turned on.", file=sys.stderr)
+        return 1
+    elif cmd == "disable-totp":
+        users[user]["totp"] = None
+        write_users(path, users)
+        print(f"TOTP is off for {user}.")
+    return 0
+
+
+USER_COMMANDS = ("add-user", "remove-user", "set-role", "enable-totp", "disable-totp", "list-users")
+
+
 def main() -> None:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(),
                         format="%(asctime)s %(levelname)-8s %(message)s")
+    if len(sys.argv) > 1 and sys.argv[1] in USER_COMMANDS:
+        sys.exit(users_cli(sys.argv[1], sys.argv[2:]))
     private_rule_self_test()
     log.info("labels=%s required=%s max_runners=%d image=%s",
              RUNNER_LABELS, REQUIRED_LABEL, MAX_RUNNERS, RUNNER_IMAGE)

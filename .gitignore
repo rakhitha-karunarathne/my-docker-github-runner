@@ -4,6 +4,8 @@ secrets/**
 !secrets/
 !secrets/tokens/
 !secrets/tokens/.gitkeep
+!secrets/dashboard/
+!secrets/dashboard/.gitkeep
 # local config (may hold overrides)
 .env
 .env.*

@@ -68,6 +68,37 @@
   .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin-left: 6px; }
   .empty { background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; padding: 22px; text-align: center; color: var(--muted); }
   .wrap { overflow-x: auto; }
+  .who { margin-left: 14px; }
+  .signout { font: inherit; font-size: 12px; color: var(--muted); background: transparent; border: 1px solid var(--line);
+             border-radius: 6px; padding: 1px 8px; cursor: pointer; margin-left: 4px; }
+  .signout:hover { color: var(--text); }
+  dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text);
+           padding: 22px; width: min(360px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgba(0, 0, 0, .4); }
+  dialog h3 { margin: 0 0 6px; font-size: 16px; }
+  dialog label { display: block; font-size: 13px; margin: 12px 0 4px; }
+  dialog input { width: 100%; font: inherit; padding: 7px 10px; color: var(--text); background: var(--bg);
+                 border: 1px solid var(--line); border-radius: 8px; }
+  dialog .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+  dialog .row button { font: inherit; padding: 6px 14px; border-radius: 8px; cursor: pointer;
+                       border: 1px solid var(--line); background: transparent; color: var(--text); }
+  dialog .row button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  #pwMsg, .dmsg { font-size: 13px; margin-top: 12px; }
+  #pwMsg.err, .dmsg.err { color: var(--red); }
+  #pwMsg.ok, .dmsg.ok { color: var(--green); }
+  dialog.wide { width: min(680px, calc(100vw - 32px)); }
+  dialog table td, dialog table th { padding: 6px 8px; }
+  dialog button, .adduser button { font: inherit; font-size: 12px; padding: 2px 8px; border-radius: 6px; cursor: pointer;
+                                   border: 1px solid var(--line); background: transparent; color: var(--text); }
+  dialog button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  dialog button.danger { color: var(--red); border-color: var(--red); }
+  .adduser { display: flex; gap: 8px; margin-top: 14px; }
+  .adduser input { flex: 1; width: auto; }
+  .adduser select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 0 6px; }
+  .secret { font-size: 16px; letter-spacing: .04em; background: var(--gray-bg); border-radius: 8px; padding: 8px 10px;
+            margin: 6px 0; user-select: all; word-break: break-all; }
+  .wrapall { word-break: break-all; margin-top: 4px; }
+  .tempbox { margin-top: 14px; border: 1px solid var(--amber); background: var(--amber-bg); border-radius: 8px; padding: 10px; }
   label.toggle { font-size: 13px; color: var(--muted); user-select: none; cursor: pointer; }
   @media (max-width: 720px) { .hide-sm { display: none; } }
 </style>
@@ -79,7 +110,8 @@
       <h1>Local runners</h1>
       <div class="sub">Private repos only · jobs labelled <span class="mono" id="req">local-docker</span></div>
     </div>
-    <div class="sub"><span class="dot" id="dot"></span><span id="updated">connecting…</span></div>
+    <div class="sub"><span class="dot" id="dot"></span><span id="updated">connecting…</span>
+      <span class="who"><span id="user"></span> <button class="signout" id="pwOpen" type="button">change password</button> <button class="signout" id="tfaOpen" type="button">two-factor</button> <button class="signout" id="usersOpen" type="button" hidden>users</button> <button class="signout" id="signout" type="button">sign out</button></span></div>
   </header>
 
   <div id="alerts"></div>
@@ -100,6 +132,71 @@
   <h2>Security events</h2>
   <div id="events"></div>
 </main>
+
+<dialog id="pwDialog">
+  <form id="pwForm">
+    <h3>Change password</h3>
+    <div class="sub" id="pwSub">Your other signed-in browsers will be signed out.</div>
+    <input type="text" name="username" id="pwUser" autocomplete="username" hidden>
+    <label for="pwCurrent">Current password</label>
+    <input id="pwCurrent" type="password" autocomplete="current-password" required maxlength="1024">
+    <label for="pwNew">New password <span class="muted">(at least 12 characters)</span></label>
+    <input id="pwNew" type="password" autocomplete="new-password" required minlength="12" maxlength="1024">
+    <label for="pwRepeat">Repeat new password</label>
+    <input id="pwRepeat" type="password" autocomplete="new-password" required minlength="12" maxlength="1024">
+    <div id="pwMsg" role="status"></div>
+    <div class="row">
+      <button type="button" id="pwCancel">Close</button>
+      <button type="submit" class="primary" id="pwSave">Change password</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="tfaDialog">
+  <form id="tfaForm">
+    <h3>Two-factor sign-in</h3>
+    <div class="sub" id="tfaState"></div>
+    <div id="tfaSetup" hidden>
+      <p class="sub">1. In your authenticator app (Google Authenticator, 1Password, Authy, ...) add an account
+        and type in this setup key, choosing "time-based":</p>
+      <div class="secret mono" id="tfaSecret"></div>
+      <details class="sub"><summary>Setup link (otpauth://)</summary><div class="mono wrapall" id="tfaUri"></div></details>
+      <p class="sub">2. Enter your password and the 6-digit code the app shows.</p>
+    </div>
+    <input type="text" name="username" id="tfaUser" autocomplete="username" hidden>
+    <div id="tfaFields" hidden>
+      <label for="tfaPassword">Password</label>
+      <input id="tfaPassword" type="password" autocomplete="current-password" maxlength="1024">
+      <label for="tfaCode">Code from the app</label>
+      <input id="tfaCode" inputmode="numeric" autocomplete="one-time-code" maxlength="7">
+    </div>
+    <div id="tfaMsg" class="dmsg" role="status"></div>
+    <div class="row">
+      <button type="button" id="tfaClose">Close</button>
+      <button type="button" class="primary" id="tfaStart" hidden>Set up</button>
+      <button type="submit" class="primary" id="tfaSubmit" hidden></button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="usersDialog" class="wide">
+  <h3>Users</h3>
+  <div class="sub">Owners can add and manage users. New and reset users get a temporary password and must choose
+    their own at the next sign-in.</div>
+  <div class="wrap"><table id="usersTable"></table></div>
+  <form id="addUserForm" class="adduser">
+    <input id="newName" placeholder="new username" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.@\-]{0,63}" autocomplete="off">
+    <select id="newRole"><option value="user">user</option><option value="owner">owner</option></select>
+    <button type="submit" class="primary">Add user</button>
+  </form>
+  <div id="tempBox" class="tempbox" hidden>
+    <div id="tempFor"></div>
+    <div class="secret mono" id="tempPw"></div>
+    <div class="sub">Give it to them privately. It isn't shown again.</div>
+  </div>
+  <div id="usersMsg" class="dmsg" role="status"></div>
+  <div class="row"><button type="button" id="usersClose">Close</button></div>
+</dialog>
 
 <script>
 "use strict";
@@ -272,11 +369,178 @@ function render() {
 async function poll() {
   try {
     const r = await fetch("/api/status", { cache: "no-store" });
-    if (r.ok) { data = await r.json(); lastFetchOk = Date.now() / 1000; }
+    if (r.status === 401) { location.href = "/login?e=expired"; return; }
+    if (r.ok) {
+      data = await r.json(); lastFetchOk = Date.now() / 1000;
+      $("user").textContent = data.user ? `${data.user}${data.role === "owner" ? " (owner)" : ""}` : "";
+      $("usersOpen").hidden = data.role !== "owner";
+      if (data.must_change_password) { openPw(true); return; }
+    }
   } catch (e) { /* shown as stale */ }
   render();
 }
 $("showHosted").addEventListener("change", render);
+
+// POST JSON to the dispatcher with this session's CSRF token. Returns [ok, status, body].
+async function api(path, body) {
+  try {
+    const r = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": (data && data.csrf) || "" },
+      body: JSON.stringify(body || {}),
+    });
+    if (r.status === 401) { location.href = "/login?e=expired"; return [false, 401, {}]; }
+    return [r.ok, r.status, await r.json().catch(() => ({}))];
+  } catch (e) {
+    return [false, 0, { message: "Can't reach the dispatcher." }];
+  }
+}
+function say(id, text, kind) { const m = $(id); m.textContent = text || ""; m.className = "dmsg " + (kind || ""); }
+
+// ---- change password (forced after a temporary password) ----
+let pwForced = false;
+function pwMessage(text, kind) { const m = $("pwMsg"); m.textContent = text; m.className = kind || ""; }
+function openPw(forced) {
+  if ($("pwDialog").open) return;
+  pwForced = forced;
+  $("pwForm").reset(); pwMessage(""); $("pwSave").disabled = false;
+  $("pwUser").value = (data && data.user) || "";
+  $("pwSub").textContent = forced
+    ? "You signed in with a temporary password. Choose your own to continue."
+    : "Your other signed-in browsers will be signed out.";
+  $("pwCancel").textContent = forced ? "Sign out" : "Close";
+  $("pwDialog").showModal(); $("pwCurrent").focus();
+}
+$("pwOpen").addEventListener("click", () => openPw(false));
+$("pwDialog").addEventListener("cancel", ev => { if (pwForced) ev.preventDefault(); });
+$("pwCancel").addEventListener("click", () => pwForced ? $("signout").click() : $("pwDialog").close());
+$("pwForm").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  if ($("pwNew").value !== $("pwRepeat").value) return pwMessage("The new passwords don't match.", "err");
+  $("pwSave").disabled = true;
+  try {
+    const r = await fetch("/api/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": (data && data.csrf) || "" },
+      body: JSON.stringify({ current: $("pwCurrent").value, new: $("pwNew").value }),
+    });
+    if (r.status === 401) { location.href = "/login?e=expired"; return; }
+    const j = await r.json().catch(() => ({}));
+    pwMessage(j.message || (r.ok ? "Password changed." : `Not changed (${r.status}).`), r.ok ? "ok" : "err");
+    if (r.ok && pwForced) { location.reload(); return; }
+    if (r.ok) { $("pwForm").reset(); $("pwSave").disabled = true; return; }
+  } catch (e) {
+    pwMessage("Not changed: can't reach the dispatcher.", "err");
+  }
+  $("pwSave").disabled = false;
+});
+// ---- two-factor (TOTP) for the signed-in user ----
+let tfaMode = "";  // "enable" while setting up, "disable" when it is on
+let tfaSetup = "";  // signed setup token from /api/totp/start, sent back to confirm
+function openTfa() {
+  $("tfaForm").reset(); say("tfaMsg", "");
+  $("tfaUser").value = (data && data.user) || "";
+  const on = !!(data && data.totp);
+  tfaMode = on ? "disable" : "";
+  $("tfaState").textContent = on
+    ? "On: signing in needs a code from your authenticator app. To turn it off, confirm with your password and a current code."
+    : "Off. Turn it on to also need a code from an authenticator app when you sign in.";
+  $("tfaSetup").hidden = true;
+  $("tfaFields").hidden = !on;
+  $("tfaStart").hidden = on;
+  $("tfaSubmit").hidden = !on;
+  $("tfaSubmit").textContent = "Turn off";
+  $("tfaSubmit").className = "danger";
+  $("tfaDialog").showModal();
+}
+$("tfaOpen").addEventListener("click", openTfa);
+$("tfaClose").addEventListener("click", () => $("tfaDialog").close());
+$("tfaStart").addEventListener("click", async () => {
+  const [ok, status, j] = await api("/api/totp/start");
+  if (!ok) return say("tfaMsg", j.message || `Failed (${status}).`, "err");
+  tfaMode = "enable"; tfaSetup = j.setup;
+  $("tfaSecret").textContent = j.secret; $("tfaUri").textContent = j.uri;
+  $("tfaSetup").hidden = false; $("tfaFields").hidden = false;
+  $("tfaStart").hidden = true; $("tfaSubmit").hidden = false;
+  $("tfaSubmit").textContent = "Turn on"; $("tfaSubmit").className = "primary";
+  $("tfaPassword").focus();
+});
+$("tfaForm").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const [ok, status, j] = await api(`/api/totp/${tfaMode}`,
+                                    { password: $("tfaPassword").value, code: $("tfaCode").value, setup: tfaSetup });
+  say("tfaMsg", j.message || (ok ? "Done." : `Failed (${status}).`), ok ? "ok" : "err");
+  if (ok) {
+    data.totp = tfaMode === "enable";
+    $("tfaState").textContent = data.totp ? "On." : "Off.";
+    $("tfaFields").hidden = true; $("tfaSetup").hidden = true; $("tfaSubmit").hidden = true;
+  }
+});
+
+// ---- users (owners only) ----
+async function loadUsers() {
+  const r = await fetch("/api/users", { cache: "no-store" });
+  if (r.status === 401) { location.href = "/login?e=expired"; return; }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { say("usersMsg", j.message || `Failed (${r.status}).`, "err"); return; }
+  const me = data && data.user;
+  const ownerCount = j.users.filter(u => u.role === "owner").length;
+  $("usersTable").innerHTML = `<tr><th>User</th><th>Role</th><th>Two-factor</th><th></th></tr>` +
+    j.users.map(u => `<tr>
+      <td>${esc(u.name)}${u.name === me ? ' <span class="tag">you</span>' : ""}
+        ${u.must_change ? ' <span class="tag">temporary password</span>' : ""}</td>
+      <td>${esc(u.role)}</td>
+      <td>${u.totp ? "on" : "off"}</td>
+      <td style="white-space:nowrap;text-align:right">
+        ${u.role === "owner" && ownerCount === 1 ? "" :
+          `<button data-act="role" data-user="${esc(u.name)}" data-role="${u.role === "owner" ? "user" : "owner"}">${u.role === "owner" ? "make user" : "make owner"}</button>`}
+        ${u.name !== me ? `<button data-act="reset" data-user="${esc(u.name)}">reset password</button>` : ""}
+        ${u.totp && u.name !== me ? `<button data-act="totp_off" data-user="${esc(u.name)}">turn off two-factor</button>` : ""}
+        ${u.name !== me ? `<button class="danger" data-act="remove" data-user="${esc(u.name)}">remove</button>` : ""}
+      </td></tr>`).join("");
+}
+function showTemp(name, pw) {
+  $("tempFor").textContent = `Temporary password for ${name}:`;
+  $("tempPw").textContent = pw; $("tempBox").hidden = false;
+}
+async function manage(body, confirmText) {
+  if (confirmText && !confirm(confirmText)) return;
+  $("tempBox").hidden = true;
+  const [ok, status, j] = await api("/api/users", body);
+  say("usersMsg", j.message || (ok ? "Done." : `Failed (${status}).`), ok ? "ok" : "err");
+  if (ok && j.temp_password) showTemp(body.user, j.temp_password);
+  await loadUsers();
+  poll();  // our own role may have changed
+}
+$("usersOpen").addEventListener("click", () => {
+  say("usersMsg", ""); $("tempBox").hidden = true; $("addUserForm").reset();
+  $("usersDialog").showModal(); loadUsers();
+});
+$("usersClose").addEventListener("click", () => { $("tempPw").textContent = ""; $("usersDialog").close(); });
+$("usersTable").addEventListener("click", ev => {
+  const b = ev.target.closest("button[data-act]");
+  if (!b) return;
+  const u = b.dataset.user, act = b.dataset.act;
+  const prompts = {
+    reset: `Reset the password of ${u}? They are signed out and get a new temporary password.`,
+    remove: `Remove ${u}? They are signed out and can't sign in again.`,
+    totp_off: `Turn off two-factor sign-in for ${u}? (For example after they lost their phone.)`,
+    role: b.dataset.role === "owner" ? `Make ${u} an owner? Owners can manage all users.` : `Make ${u} a normal user?`,
+  };
+  manage({ action: act, user: u, role: b.dataset.role }, prompts[act]);
+});
+$("addUserForm").addEventListener("submit", ev => {
+  ev.preventDefault();
+  manage({ action: "add", user: $("newName").value.trim(), role: $("newRole").value })
+    .then(() => $("addUserForm").reset());
+});
+
+$("signout").addEventListener("click", async () => {
+  try {
+    await fetch("/logout", { method: "POST", headers: { "X-CSRF-Token": (data && data.csrf) || "" } });
+  } catch (e) { /* go to the sign-in page anyway */ }
+  location.href = "/login?e=out";
+});
 
 let runningContainers = new Set();
 function killBtn(name, label) {
@@ -313,6 +577,7 @@ Job: ${label}` : "") + `
       headers: { "Content-Type": "application/json", "X-CSRF-Token": (data && data.csrf) || "" },
       body: JSON.stringify({ container: name }),
     });
+    if (r.status === 401) { location.href = "/login?e=expired"; return; }
     const j = await r.json().catch(() => ({}));
     alert(r.ok ? `Killed: ${name}` : `Not killed (${r.status}): ${j.message || "error"}`);
   } catch (e) {

@@ -80,9 +80,13 @@ docker compose logs -f dispatcher
 
 You should see `PRIVATE-ONLY: <owner>: N private repos served, M non-private skipped`.
 
+Then open http://localhost:8080, sign in as `admin` / `admin`, and choose your own
+password straight away (see [Dashboard sign-in](#dashboard-sign-in)).
+
 ## Dashboard
 
-Open **http://localhost:8080**. The dispatcher serves it, and it shows:
+Open **http://localhost:8080** and sign in (see [Dashboard sign-in](#dashboard-sign-in)).
+The dispatcher serves it, and it shows:
 - active jobs grouped by owner → project, with status (running, runner starting,
   waiting for free slot, queued on GitHub-hosted), branch, runner and elapsed time
 - runner slot usage, the local queue, API budget per token
@@ -97,12 +101,98 @@ For a clean "Canceled by you" record, use GitHub's **Cancel workflow** button
 (the "open ↗" link) instead. Kills are listed under Security events.
 
 Apart from force kill it's read-only, and it's published on `127.0.0.1` only.
-The kill action also needs a per-process token that only the dashboard page
+The kill action also needs a per-session token that only the dashboard page
 itself can read, plus a same-origin check, so other websites open in your
 browser can't trigger it. Requests with any other `Host`
 header are rejected. It reuses the dispatcher's polling, so it costs no extra
 GitHub API calls (except one lookup per finished local job). Change the port with
 `DASHBOARD_PORT` in `.env`.
+
+### Dashboard sign-in
+
+Every page except `/healthz` (used by Docker's health check) needs a username
+and password, plus a 6-digit authenticator code for users who turned on
+two-factor sign-in (TOTP).
+
+**First start: default owner.** When there are no users, the dispatcher creates
+an **owner** called `admin` with the password `admin`. You can change both
+before the first start with `DASHBOARD_DEFAULT_OWNER` and
+`DASHBOARD_DEFAULT_PASSWORD` in `.env`. Sign in at http://localhost:8080 right
+away: you must choose a new password (at least 12 characters) before anything
+else works. Until you do, anyone who can open the dashboard on this PC can
+take the account, so do it first.
+
+**Everyone changes their first password.** Every new user starts with a
+temporary password and must choose their own at the first sign-in. That covers
+the default owner, users an owner adds in the dashboard, and passwords set with
+the `add-user` command. The same goes for a password an owner resets.
+
+**Roles**
+- **Owner:** everything a user can do, plus the **users** button. It adds users,
+  makes a user an owner (or an owner a normal user), resets passwords, turns off
+  someone's two-factor sign-in (for example after they lose their phone), and
+  removes users. There is always at least one owner, and owners can't remove
+  themselves.
+- **User:** sees the dashboard, can force-kill runners, and manages their own
+  account.
+
+**Your own account** (buttons at the top right):
+- **change password:** asks for the current password. Your other browsers are
+  signed out.
+- **two-factor:** shows a setup key, plus an `otpauth://` link, for any
+  authenticator app (Google Authenticator, 1Password, Authy, ...). You turn it on
+  with your password and a code from the app. To turn it off you need your
+  password and a current code. Each code works only once.
+
+**How sign-in works.** Signing in gives the browser a signed token (a JWT, HS256)
+in a cookie that page scripts can't read and other sites can't send. The server
+keeps no session list.
+- A token lasts `DASHBOARD_TOKEN_HOURS` (default 12) and survives dispatcher
+  restarts.
+- Each token carries a fingerprint of the user's password hash. So changing or
+  resetting a password, or removing the user, stops all their tokens at once.
+  Role changes apply at once too.
+- **sign out** removes the token from that browser only. Because nothing is
+  stored on the server, a copied token keeps working until it expires. To end
+  everyone's sign-ins at once, delete `secrets/dashboard/jwt.key` and restart
+  the dispatcher.
+- After 5 failed attempts for a username within 15 minutes, that username is
+  locked for the rest of the 15 minutes. Wrong names share one such limit. The
+  error never says whether the username, password or code was wrong. These
+  counters are the only sign-in state kept in memory.
+
+**Files** (in `secrets/dashboard/`, git-ignored; keep them as private as your
+tokens):
+- `users.txt`: one line per user. It holds the username, a salted **scrypt**
+  hash of the password (never the password itself), and the TOTP secret, role
+  and "must change password" flag where they apply. Owners edit it from the
+  dashboard, so the dispatcher mounts the folder writable. It's re-read on every
+  request.
+- `jwt.key`: the token signing key, created on first start.
+
+**Commands** (for recovery, or if you don't want to use the dashboard). Run them
+from the repo folder; they change `secrets/dashboard/users.txt`:
+
+```powershell
+docker run --rm -it -v "${PWD}/secrets/dashboard:/run/secrets/dashboard" gh-runner-dispatcher:latest python /app/dispatcher.py list-users
+```
+
+Swap `list-users` for:
+- `add-user <name>`: add a user, or set a new password for an existing one. The
+  password is temporary either way. The first user in an empty file becomes the
+  owner.
+- `set-role <name> owner|user`: make someone an owner, for example if no owner
+  is left.
+- `enable-totp <name>` / `disable-totp <name>`: turn two-factor sign-in on or off
+  for a user.
+- `remove-user <name>`: delete a user.
+
+**Reaching it from elsewhere.** The dashboard is plain HTTP on `127.0.0.1`. If
+you put it behind an HTTPS proxy, set `DASHBOARD_ALLOWED_HOSTS` to the proxy's
+host name and `DASHBOARD_COOKIE_SECURE=true`. Change the default owner's
+password before you expose it.
+
+Force kills and user changes are logged with the username that made them.
 
 ## How polling works
 
