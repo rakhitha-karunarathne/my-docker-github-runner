@@ -331,6 +331,7 @@ class Dispatcher:
         self.active_runs: dict[str, int] = {}
         self.prev_local: dict[int, dict] = {}
         self.recent: deque = deque(maxlen=30)
+        self.pending_deletes: deque = deque()  # (owner, repo, runner_id) from dashboard kills
         self.snapshot: dict = {"generated_at": 0, "repos": [], "containers": [], "recent": [],
                                "events": [], "served": {}, "rate": {}, "max_runners": MAX_RUNNERS,
                                "poll_seconds": POLL_SECONDS}
@@ -373,6 +374,11 @@ class Dispatcher:
 
     # ---- cleanup -------------------------------------------------------- #
     def reap(self) -> None:
+        while self.pending_deletes:
+            owner, full, rid = self.pending_deletes.popleft()
+            gh = self.ghs.get(owner)
+            if gh:
+                gh.delete_runner(full, rid)
         now = time.time()
         for c in our_containers(self.dk):
             full, rid = c.labels.get(L_REPO, ""), c.labels.get(L_RUNNER_ID)
@@ -568,7 +574,7 @@ class Dispatcher:
 
 
 # --------------------------------------------------------------------------- #
-# Dashboard (read-only, served by the dispatcher)
+# Dashboard (served by the dispatcher; one action: force-kill a local runner)
 # --------------------------------------------------------------------------- #
 def job_record(j: dict, run: dict, full: str, owner: str) -> dict:
     labels = j.get("labels", [])
@@ -585,10 +591,40 @@ def job_record(j: dict, run: dict, full: str, owner: str) -> dict:
     }
 
 
+def force_kill_runner(dk, name: str, pending_deletes: deque) -> tuple[int, str]:
+    """Dashboard action: kill one RUNNING runner container started by this dispatcher.
+    The job on GitHub then fails (runner lost); its registration is deleted by the main loop."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name or ""):
+        return 400, "invalid container name"
+    matches = [c for c in dk.containers.list(filters={"label": f"{L_APP}={NAME_PREFIX}"})
+               if c.name == name]
+    if not matches:
+        return 404, "no running runner container with that name"
+    c = matches[0]
+    full, rid, owner = c.labels.get(L_REPO, ""), c.labels.get(L_RUNNER_ID), c.labels.get(L_OWNER, "")
+    kill_container(c)
+    if rid:
+        pending_deletes.append((owner, full, rid))
+    log.warning("dashboard: user force-killed runner %s (%s)", name, full)
+    add_event("warning", full, f"runner {name} force-killed from the dashboard; "
+                               f"GitHub will mark its job as failed")
+    return 200, f"runner {name} killed"
+
+
 def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
     allowed_hosts = {f"localhost:{DASHBOARD_PORT}", f"127.0.0.1:{DASHBOARD_PORT}",
                      "localhost", "127.0.0.1"}
     allowed_hosts |= {h.strip() for h in os.environ.get("DASHBOARD_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    allowed_origins = {f"http://{h}" for h in allowed_hosts}
+    # Per-process token for the kill action. Only same-origin pages can read it from
+    # /api/status (no CORS headers are ever sent), so other websites can't use it.
+    csrf_token = secrets.token_urlsafe(32)
+    docker_client = {}
+
+    def dk():
+        if "c" not in docker_client:  # own client: don't share the main loop's
+            docker_client["c"] = docker.from_env()
+        return docker_client["c"]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # keep dispatcher logs clean
@@ -607,6 +643,30 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
             self.end_headers()
             self.wfile.write(body)
 
+        def do_POST(self):
+            if (self.headers.get("Host") or "").lower() not in allowed_hosts:
+                return self._send(403, b'{"message": "forbidden host"}', "application/json")
+            if self.path.split("?", 1)[0] != "/api/kill":
+                return self._send(404, b'{"message": "not found"}', "application/json")
+            origin = (self.headers.get("Origin") or "").lower()
+            if origin and origin not in allowed_origins:
+                return self._send(403, b'{"message": "forbidden origin"}', "application/json")
+            if not secrets.compare_digest(self.headers.get("X-CSRF-Token") or "", csrf_token):
+                return self._send(403, b'{"message": "missing or invalid token"}', "application/json")
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return self._send(415, b'{"message": "expected JSON"}', "application/json")
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 2048:
+                return self._send(400, b'{"message": "bad body"}', "application/json")
+            try:
+                body = json.loads(self.rfile.read(length))
+                name = body.get("container", "") if isinstance(body, dict) else ""
+                code, msg = force_kill_runner(dk(), name, d.pending_deletes)
+            except Exception as e:
+                log.exception("dashboard kill failed")
+                code, msg = 500, f"kill failed: {e}"
+            self._send(code, json.dumps({"message": msg}).encode(), "application/json")
+
         def do_GET(self):
             # Host check blocks DNS-rebinding pages from reading the API.
             if (self.headers.get("Host") or "").lower() not in allowed_hosts:
@@ -615,7 +675,7 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
             if path in ("/", "/index.html"):
                 return self._send(200, (WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
             if path == "/api/status":
-                snap = dict(d.snapshot, now=time.time(), watchdog_alive=wd.is_alive())
+                snap = dict(d.snapshot, now=time.time(), watchdog_alive=wd.is_alive(), csrf=csrf_token)
                 return self._send(200, json.dumps(snap).encode(), "application/json")
             if path == "/healthz":
                 ok = wd.is_alive() and time.time() - d.snapshot.get("generated_at", 0) < POLL_SECONDS * 4 + 120
