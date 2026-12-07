@@ -1,0 +1,11 @@
+# Copy to .github/workflows/ in a PRIVATE repo to test the local runner.
+name: local-docker-test
+on: [workflow_dispatch, push]
+jobs:
+  test:
+    runs-on: [self-hosted, local-docker]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker version
+      - run: docker run --rm hello-world
+      - run: docker compose version

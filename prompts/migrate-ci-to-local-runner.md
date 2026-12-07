@@ -1,0 +1,270 @@
+# Task: move this repo's GitHub Actions CI onto my local Docker self-hosted runner
+
+You are a coding agent working in a single git repository. If you can run
+shell commands, use them for the checks below. If you can't, ask me to run them
+and paste the output; never guess. Change its existing GitHub Actions
+workflows so the Linux jobs run on my local self-hosted runner instead of
+GitHub-hosted runners. Keep the change minimal, reversible, and reviewable.
+
+## Hard rules (stop if any fail)
+1. **Private repos only.** First run `gh repo view --json visibility -q .visibility`
+   If `gh` isn't available, ask me for the repo's visibility. If the result is anything other than `PRIVATE`,
+   **stop and make no changes**. My runner refuses public repos, and a self-hosted
+   runner on a public repo is a security risk.
+2. Don't change workflow triggers, secrets, environment names, permissions
+   blocks, deploy targets, or job logic beyond what this task needs.
+3. Don't commit or push unless I ask. Show me the diff and a summary.
+4. Only touch files under `.github/workflows/` (and `.github/actions/` composite
+   actions if they hard-code a runner), plus the agent instruction files and the
+   one policy workflow described in section 5. Don't add any other files.
+
+## About the runner
+- Workflows select it with the labels `[self-hosted, local-docker]`.
+  The runner has exactly these labels: `self-hosted, linux, x64, local-docker`.
+  A job is picked up only if its `runs-on` labels include `local-docker`
+  **and** use only those four labels.
+- Each job gets a fresh, ephemeral container (one job, then destroyed), so
+  there's no state between jobs or runs.
+- OS: **Ubuntu 24.04, x64**. User `runner` with passwordless `sudo`.
+- Preinstalled: `git`, `curl`, `jq`, `unzip`, `python3`, `docker` CLI with
+  **buildx** and **compose** (talking to the host Docker engine).
+- **Not** preinstalled, unlike `ubuntu-latest`: node/npm, java, dotnet, go,
+  gcc/make/build-essential, wget, zip, browsers, cloud CLIs (aws/az/gcloud),
+  kubectl, helm, etc.
+- Docker is the **host's** Docker engine via the mounted socket:
+  - `docker build`, `docker run`, `docker compose up`, `docker/build-push-action`,
+    and `docker/setup-buildx-action` work.
+  - **Job-level `container:` and `services:` are NOT reliable**, because of
+    host path mapping. Don't use them.
+  - Containers a job starts keep running after the job unless removed, so
+    always clean up.
+  - Use `localhost` only from inside the same container network. To reach a
+    container you started from the job's shell, publish a port and connect to
+    `host.docker.internal:<port>`, or run the client in the same Docker network.
+    On GitHub-hosted runners the same port is on `localhost`, so choose the host
+    with `${{ vars.USE_GITHUB_RUNNER == 'true' && 'localhost' || 'host.docker.internal' }}`.
+
+## What to change
+
+### 1. `runs-on`: local by default, with a GitHub fallback switch
+For every job that currently uses `ubuntu-latest` / `ubuntu-24.04` /
+`ubuntu-22.04` (or a matrix that resolves to them), replace `runs-on` with:
+
+```yaml
+runs-on: ${{ vars.USE_GITHUB_RUNNER == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","local-docker"]') }}
+```
+
+(Keep the original Ubuntu version in the fallback if it wasn't `ubuntu-latest`.)
+
+Jobs run on my **local runner by default**; no setup is needed. Only if I set
+the repository variable `USE_GITHUB_RUNNER=true` (Settings → Secrets and
+variables → Actions → Variables) do they fall back to GitHub-hosted runners,
+for example when my machine is off for a while. No code change is needed either way.
+
+**Leave these on GitHub-hosted runners, unchanged:**
+- macOS / Windows jobs, ARM (`*-arm`) jobs, GPU or large runners
+- jobs that already use other self-hosted labels
+- matrix entries for non-Linux OSes (only switch the Linux entries; if a matrix
+  mixes OSes, apply the expression to the Linux value inside the matrix
+  or restructure minimally)
+
+### 2. Add the toolchains the job relied on
+Because the image is minimal, add the official setup actions where the job
+used a preinstalled tool. Pin them to the major versions the repo already uses
+elsewhere, or current majors:
+- Node: `actions/setup-node@v4` (respect `.nvmrc` / `.node-version` / `engines`)
+- Python: `actions/setup-python@v5` (needed for a specific version or pip caching)
+- Java: `actions/setup-java@v4` (`distribution: temurin`)
+- .NET: `actions/setup-dotnet@v4`; Go: `actions/setup-go@v5`
+- pnpm/yarn: `pnpm/action-setup` / `corepack enable` after setup-node
+- Native build tools: add a step
+  `sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential <others>`
+  (only the packages actually needed: `make`, `gcc`, `zip`, `wget`, `libpq-dev`, …)
+- Browsers / Playwright: `npx playwright install --with-deps <browser>`
+- Cloud CLIs: use the vendor's setup action, or run them in their official Docker image.
+
+Add these setup steps **unconditionally**, not only for the local runner. They're harmless (fast no-ops or quick installs) on
+`ubuntu-latest`, which keeps the workflow identical in both modes.
+
+### 3. Replace `services:` and `container:`
+- **`services:`** (postgres, redis, mysql, etc.): remove the block and add
+  explicit steps instead:
+  ```yaml
+  - name: Start services
+    run: |
+      name=pg-${{ github.run_id }}-${{ github.job }}
+      docker run -d --name "$name" -e POSTGRES_PASSWORD=postgres -p 5432 postgres:16
+      for i in $(seq 1 60); do docker exec "$name" pg_isready -U postgres && break; sleep 1; done
+      echo "PGPORT=$(docker port "$name" 5432 | head -1 | awk -F: '{print $NF}')" >> "$GITHUB_ENV"
+      # local runner = job is inside a container -> reach the host; GitHub-hosted = localhost
+      echo "PGHOST=${{ vars.USE_GITHUB_RUNNER == 'true' && 'localhost' || 'host.docker.internal' }}" >> "$GITHUB_ENV"
+  ...
+  - name: Stop services
+    if: always()
+    run: docker rm -f pg-${{ github.run_id }}-${{ github.job }} || true
+  ```
+  Use a **random host port (`-p PORT`, no host part)** and unique container names that include
+  `github.run_id`/`github.job`, because several jobs share one Docker host. Point
+  the app at the exported host/port. If the repo has a `docker-compose.yml`
+  for tests, prefer `docker compose -p ci-${{ github.run_id }}-${{ github.job }} up -d --wait`
+  and `docker compose ... down -v` in an `if: always()` step.
+- **`container:`**: remove it. Either install the needed tools with setup
+  actions, or wrap the commands in
+  `docker run --rm -v "$PWD":/w -w /w <image> <cmd>`.
+  Note: under host-socket Docker, a `-v "$PWD":/w` bind mount refers to a path on
+  the host, which doesn't contain the checkout. Prefer
+  `docker build` with a Dockerfile `COPY`, or `docker cp` the sources in. If
+  that's too invasive, leave that job on GitHub-hosted runners and tell me why.
+
+  This also matters for services: anything mounting files from the workspace
+  into a container (`-v ./config:/etc/x`) won't see the files. Use `docker cp`
+  or bake them into an image.
+
+### 3b. Mobile / Android repos
+- **Runs locally:** Gradle builds (`assemble*`, `bundle*`), unit tests
+  (`test*`), lint, detekt/ktlint, signing, and uploads (Play / Firebase App Distribution).
+  Unlike `ubuntu-latest`, the local image has **no JDK and no Android SDK**,
+  so add, unconditionally:
+  ```yaml
+  - uses: actions/setup-java@v4
+    with: { distribution: temurin, java-version: '17' }   # match the project's AGP/Gradle requirement
+  - uses: android-actions/setup-android@v3                # installs SDK cmdline-tools + accepts licenses
+  - uses: gradle/actions/setup-gradle@v4                  # Gradle + dependency caching
+  ```
+  If the project needs specific SDK packages (NDK, CMake, build-tools), install
+  them with `sdkmanager "ndk;<ver>" "cmake;<ver>"` in a step.
+- **Must stay on GitHub-hosted:** anything that boots an **Android emulator**
+  (`reactivecircus/android-emulator-runner`, `connectedAndroidTest`,
+  instrumented or UI tests on an emulator). The local Docker host has **no KVM**,
+  so emulators can't run there. Keep those jobs on `ubuntu-latest`, marked
+  `# runner: github-hosted (Android emulator needs KVM)`. If one job mixes
+  build and emulator tests, split it into a local build/unit-test job and a
+  GitHub-hosted emulator job (pass the APKs with `actions/upload-artifact` /
+  `download-artifact`), unless that's too invasive, in which case keep the
+  whole job on GitHub and say why.
+- **iOS / anything on `macos-*`:** stays on GitHub-hosted (the local runner is Linux).
+- **React Native / Flutter / Expo:** additionally use `actions/setup-node@v4`
+  (plus the package manager), or `subosito/flutter-action@v2`; Android parts as above.
+- **Memory:** the Docker host has about 13.6 GB RAM and 8 CPUs, shared by up to 4
+  concurrent jobs. Keep Gradle in check with
+  `env: GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2"`,
+  and don't raise `org.gradle.jvmargs` above `-Xmx3g` for CI.
+- **Signing secrets:** unchanged. Decode the keystore into `$RUNNER_TEMP`, never
+  into the repo, and never print it.
+
+### 4. Other gotchas to check and fix
+- **Caching:** `actions/cache` and setup-* caching work (they use GitHub's cache
+  service), so keep them.
+- **Docker layer cache:** `cache-from: type=gha` / `cache-to: type=gha,mode=max`
+  in `docker/build-push-action` works; local layer cache also persists on the host.
+- **Disk-cleanup steps** written for GitHub runners (e.g. deleting
+  `/usr/share/dotnet`, `/opt/ghc`, the "free disk space" actions): remove them or
+  gate them with `if: ${{ vars.USE_GITHUB_RUNNER == 'true' }}`. They would
+  fail or touch nothing useful.
+- **Hard-coded paths** like `/home/runner/work/...` or `$HOME/.cache` assumptions:
+  use `${{ github.workspace }}` / `$RUNNER_TEMP` instead.
+- **`timeout-minutes`:** keep them; add one (e.g. 60) to jobs that have none, so
+  a stuck local job can't block the runner forever.
+- **Concurrency:** builds share one Docker host, so don't use fixed container
+  names or fixed host ports anywhere in steps.
+- **Secrets:** unchanged. Never echo them; the runner is local but logs still go to GitHub.
+
+### 5. Make local the default for all future CI work
+So that any job or workflow added later (by me or by any AI agent) also runs
+locally unless I say otherwise, set up both of these:
+
+**a) A persistent instruction for coding agents.** Create `AGENTS.md` in the repo
+root, or append this section to it if it exists (don't duplicate it if already
+present). Use this text exactly:
+
+````markdown
+## CI runner policy (always follow)
+- Every **new or modified Linux job** in `.github/workflows/` (or reusable workflow /
+  composite action) must use this `runs-on`, unless the user explicitly asks otherwise:
+  ```yaml
+  runs-on: ${{ vars.USE_GITHUB_RUNNER == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","local-docker"]') }}
+  ```
+  Don't use a bare `ubuntu-latest` / `ubuntu-XX.04`.
+- Use a GitHub-hosted runner only if the user explicitly asks for one, or the job
+  needs macOS / Windows / ARM / GPU / an Android emulator (no KVM locally).
+  Then mark the line with a trailing comment
+  `# runner: github-hosted (<reason>)` so the policy check allows it.
+- Android builds and unit tests DO run locally: add `actions/setup-java`,
+  `android-actions/setup-android` and `gradle/actions/setup-gradle`.
+- Local runner facts: ephemeral Ubuntu 24.04 x64 container; preinstalled only
+  git, curl, jq, unzip, python3, docker + buildx + compose; passwordless sudo.
+  Add `actions/setup-*` or `apt-get` steps for anything else (unconditionally).
+- Docker is the host engine: no job-level `services:` or `container:`. Start
+  containers with `docker run` / `docker compose` steps using random host ports
+  (`-p PORT`), unique names containing `${{ github.run_id }}-${{ github.job }}`,
+  an `if: always()` cleanup step, and host
+  `${{ vars.USE_GITHUB_RUNNER == 'true' && 'localhost' || 'host.docker.internal' }}`.
+- Always set `timeout-minutes` on jobs.
+- Jobs run locally by default. Setting the repo variable `USE_GITHUB_RUNNER=true`
+  sends them to GitHub-hosted runners instead.
+- The local runner only serves **private** repos. If this repo is ever made
+  public, local jobs are refused and just wait in the queue (by design);
+  set `USE_GITHUB_RUNNER=true` if CI should keep working.
+````
+
+Then make sure every agent picks it up:
+- `CLAUDE.md` (Claude Code): if it exists, add a line `@AGENTS.md` (an import)
+  unless it already references AGENTS.md; if it doesn't exist, create it
+  containing just `@AGENTS.md`.
+- If the repo has other agent instruction files (e.g. `GROK.md`,
+  `.github/copilot-instructions.md`, `.cursorrules`, `.cursor/rules/*`), add a
+  one-line pointer: `Follow the "CI runner policy" in AGENTS.md.`
+- If you (the agent running this prompt) natively read a different instructions
+  file than these, add the same one-line pointer there too, and tell me which file.
+
+**b) An automated guard** so a non-compliant job can't slip in unnoticed. Add
+exactly this workflow as `.github/workflows/runner-policy.yml`:
+
+```yaml
+name: runner-policy
+on:
+  pull_request:
+    paths: ['.github/workflows/**']
+  push:
+    paths: ['.github/workflows/**']
+jobs:
+  check:
+    runs-on: ${{ vars.USE_GITHUB_RUNNER == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","local-docker"]') }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux jobs must default to the local runner
+        run: |
+          bad=$(grep -nE 'ubuntu-(latest|[0-9]{2}\.[0-9]{2})' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null \
+                | grep -v 'workflows/runner-policy.yml:' \
+                | grep -v 'USE_GITHUB_RUNNER' \
+                | grep -v '# runner: github-hosted' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::GitHub-hosted Ubuntu runner used without the local-runner switch:"
+            echo "$bad"
+            echo "Use the USE_GITHUB_RUNNER runs-on expression from AGENTS.md, or append '# runner: github-hosted (<reason>)' to opt out."
+            exit 1
+          fi
+```
+
+Make sure every workflow in the repo passes this check after your changes:
+run the same `grep` pipeline locally, or reason through each match. Any line
+that must stay GitHub-hosted (including matrix `os:` entries) gets the
+`# runner: github-hosted (<reason>)` comment.
+
+## Output
+1. The visibility check result.
+2. A table: workflow file → job → old `runs-on` → new `runs-on` / "kept on
+   GitHub" + reason.
+3. Every added or removed step, grouped by job, with a one-line reason.
+4. The full diff.
+5. What I need to do: any required repo settings, and anything you weren't
+   sure about. (No variable is needed for local runs.)
+6. A short manual test plan: trigger the workflow as-is (local runner, check
+   `docker ps` for an `ldr-...` container), then optionally with
+   `USE_GITHUB_RUNNER=true` (GitHub runner), and what to look for.
+7. Which agent instruction files you created or changed, and the result of the
+   runner-policy check against the current workflows.
+
+
+commit, pr, merge

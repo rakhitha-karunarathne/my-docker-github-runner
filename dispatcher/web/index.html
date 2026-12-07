@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local runners</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #646d78; --line: #e3e6ea;
+    --blue: #1f6feb; --blue-bg: #e7f0fe; --amber: #9a6700; --amber-bg: #fff4d6;
+    --green: #1a7f37; --green-bg: #e3f5e8; --red: #c62828; --red-bg: #fde8e8;
+    --violet: #6f42c1; --violet-bg: #efe9fb; --gray-bg: #eef0f2;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e1116; --panel: #161b22; --text: #e6edf3; --muted: #8b949e; --line: #2a313b;
+      --blue: #58a6ff; --blue-bg: #13243d; --amber: #d29922; --amber-bg: #2e2410;
+      --green: #3fb950; --green-bg: #132a1b; --red: #f85149; --red-bg: #3a1618;
+      --violet: #bc8cff; --violet-bg: #261c3d; --gray-bg: #21262d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 24px 20px 48px; }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 28px 0 10px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); margin-right: 6px; }
+  .dot.stale { background: var(--red); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 18px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .tile .k { color: var(--muted); font-size: 12px; }
+  .tile .v { font-size: 22px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .tile .v small { font-size: 13px; color: var(--muted); font-weight: 400; }
+  .bar { height: 4px; background: var(--gray-bg); border-radius: 2px; margin-top: 8px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--blue); }
+  .alert { margin-top: 16px; border: 1px solid var(--red); background: var(--red-bg); color: var(--red);
+           border-radius: 10px; padding: 10px 14px; }
+  .alert div + div { margin-top: 4px; }
+  .owner { margin-top: 8px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 12px; overflow: hidden; }
+  .card-h { display: flex; justify-content: space-between; align-items: center; gap: 10px;
+            padding: 10px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .card-h .repo { font-weight: 600; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { padding: 8px 14px; text-align: left; vertical-align: middle; border-top: 1px solid var(--line); }
+  tr:first-child td { border-top: 0; }
+  th { font-weight: 500; color: var(--muted); font-size: 12px; border-top: 0; border-bottom: 1px solid var(--line); }
+  td.num, .mono { font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .job { font-weight: 500; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; white-space: nowrap; }
+  .p-run { color: var(--blue); background: var(--blue-bg); }
+  .p-queue { color: var(--amber); background: var(--amber-bg); }
+  .p-start { color: var(--violet); background: var(--violet-bg); }
+  .p-ok { color: var(--green); background: var(--green-bg); }
+  .p-bad { color: var(--red); background: var(--red-bg); }
+  .p-gray { color: var(--muted); background: var(--gray-bg); }
+  .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin-left: 6px; }
+  .empty { background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; padding: 22px; text-align: center; color: var(--muted); }
+  .wrap { overflow-x: auto; }
+  label.toggle { font-size: 13px; color: var(--muted); user-select: none; cursor: pointer; }
+  @media (max-width: 720px) { .hide-sm { display: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Local runners</h1>
+      <div class="sub">Private repos only · jobs labelled <span class="mono" id="req">local-docker</span></div>
+    </div>
+    <div class="sub"><span class="dot" id="dot"></span><span id="updated">connecting…</span></div>
+  </header>
+
+  <div id="alerts"></div>
+  <div class="tiles" id="tiles"></div>
+
+  <div style="display:flex;justify-content:space-between;align-items:baseline">
+    <h2>Active jobs by project</h2>
+    <label class="toggle"><input type="checkbox" id="showHosted" checked> show GitHub-hosted jobs</label>
+  </div>
+  <div id="projects"></div>
+
+  <h2>Runner containers</h2>
+  <div id="runners"></div>
+
+  <h2>Recently finished (local)</h2>
+  <div id="recent"></div>
+
+  <h2>Security events</h2>
+  <div id="events"></div>
+</main>
+
+<script>
+"use strict";
+let data = null, lastFetchOk = 0;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const safeUrl = u => (typeof u === "string" && u.startsWith("https://github.com/")) ? u : "#";
+const ts = iso => iso ? Date.parse(iso) / 1000 : null;
+
+function dur(sec) {
+  if (sec == null || !isFinite(sec) || sec < 0) return "–";
+  sec = Math.floor(sec);
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return h ? `${h}h ${m}m` : m ? `${m}m ${s}s` : `${s}s`;
+}
+function ago(epoch) { return epoch ? dur(Date.now() / 1000 - epoch) + " ago" : "–"; }
+
+function jobPill(j) {
+  if (j.status === "in_progress") return '<span class="pill p-run">running</span>';
+  if (j.status === "queued") {
+    if (!j.local) return '<span class="pill p-queue">queued</span>';
+    if (j.phase === "runner starting") return '<span class="pill p-start">runner starting</span>';
+    if (j.phase === "waiting for free slot") return '<span class="pill p-queue">waiting for free slot</span>';
+    return '<span class="pill p-queue">queued</span>';
+  }
+  if (j.status === "waiting") return '<span class="pill p-gray">waiting for approval</span>';
+  return `<span class="pill p-gray">${esc(j.status)}</span>`;
+}
+function conclPill(c) {
+  const cls = c === "success" ? "p-ok" : (c === "failure" || c === "timed_out") ? "p-bad" : "p-gray";
+  return `<span class="pill ${cls}">${esc(c || "unknown")}</span>`;
+}
+function jobTime(j, now) {
+  if (j.status === "in_progress") return dur(now - ts(j.started_at));
+  return "queued " + dur(now - ts(j.created_at));
+}
+
+function render() {
+  if (!data) return;
+  const now = Date.now() / 1000;
+  const showHosted = $("showHosted").checked;
+  $("req").textContent = data.required_label || "local-docker";
+
+  // freshness
+  const age = now - (data.generated_at || 0);
+  const stale = !data.generated_at || age > (data.poll_seconds || 15) * 4 + 30 || now - lastFetchOk > 20;
+  $("dot").className = "dot" + (stale ? " stale" : "");
+  $("updated").textContent = data.generated_at
+    ? `GitHub polled ${dur(age)} ago · every ${data.poll_seconds}s` : "waiting for first poll…";
+
+  const repos = data.repos || [];
+  const all = repos.flatMap(r => r.jobs);
+  const local = all.filter(j => j.local);
+  const running = local.filter(j => j.status === "in_progress").length;
+  const waitingSlot = local.filter(j => j.phase === "waiting for free slot").length;
+  const queuedLocal = local.filter(j => j.status === "queued").length;
+  const hosted = all.filter(j => !j.local).length;
+  const containersUp = (data.containers || []).filter(c => c.status === "running").length;
+  const served = Object.values(data.served || {}).reduce((a, b) => a + b, 0);
+  const max = data.max_runners || 1;
+  const rates = Object.entries(data.rate || {}).filter(([, r]) => r && r.limit);
+  const minRate = rates.length ? rates.reduce((m, [, r]) => Math.min(m, r.remaining / r.limit), 1) : null;
+
+  // alerts
+  const alerts = [];
+  if (data.watchdog_alive === false) alerts.push("Watchdog is not running: the dispatcher will stop all runners.");
+  if (stale && data.generated_at) alerts.push("Data is stale: the dispatcher hasn't completed a poll recently.");
+  if (now - lastFetchOk > 20) alerts.push("Can't reach the dispatcher.");
+  const recentCrit = (data.events || []).filter(e => e.level === "critical" && now - e.time < 3600);
+  recentCrit.forEach(e => alerts.push(`${e.repo}: ${e.message}`));
+  $("alerts").innerHTML = alerts.length
+    ? `<div class="alert">${alerts.map(a => `<div>${esc(a)}</div>`).join("")}</div>` : "";
+
+  $("tiles").innerHTML = `
+    <div class="tile"><div class="k">Runner slots in use</div>
+      <div class="v">${containersUp} <small>/ ${max}</small></div>
+      <div class="bar"><i style="width:${Math.min(100, containersUp / max * 100)}%"></i></div></div>
+    <div class="tile"><div class="k">Running locally</div><div class="v">${running}</div></div>
+    <div class="tile"><div class="k">Queued locally</div><div class="v">${queuedLocal}
+      ${waitingSlot ? `<small>(${waitingSlot} waiting for slot)</small>` : ""}</div></div>
+    <div class="tile"><div class="k">GitHub-hosted active</div><div class="v">${hosted}</div></div>
+    <div class="tile"><div class="k">Private repos served</div><div class="v">${served}</div></div>
+    <div class="tile"><div class="k">API budget left</div>
+      <div class="v">${minRate == null ? "–" : Math.round(minRate * 100) + "%"}</div>
+      <div class="sub">${rates.map(([o, r]) => `${esc(o)}: ${r.remaining}/${r.limit}`).join("<br>")}</div></div>`;
+
+  // projects grouped by owner
+  const byOwner = {};
+  for (const r of repos) {
+    const jobs = r.jobs.filter(j => showHosted || j.local)
+      .sort((a, b) => (a.status === "in_progress" ? 0 : 1) - (b.status === "in_progress" ? 0 : 1)
+                   || String(a.created_at).localeCompare(String(b.created_at)));
+    if (!jobs.length) continue;
+    const owner = r.repo.split("/")[0];
+    (byOwner[owner] ||= []).push({ ...r, jobs });
+  }
+  const owners = Object.keys(byOwner).sort();
+  $("projects").innerHTML = owners.length ? owners.map(o => `
+    <div class="owner"><h2 style="margin-top:14px">${esc(o)}</h2>
+    ${byOwner[o].map(r => {
+      const run = r.jobs.filter(j => j.status === "in_progress").length;
+      const q = r.jobs.filter(j => j.status !== "in_progress").length;
+      return `<div class="card">
+        <div class="card-h">
+          <a class="repo" href="${safeUrl("https://github.com/" + r.repo + "/actions")}" target="_blank" rel="noopener">${esc(r.repo.split("/")[1])}</a>
+          <div class="chips">
+            ${run ? `<span class="pill p-run">${run} running</span>` : ""}
+            ${q ? `<span class="pill p-queue">${q} queued</span>` : ""}
+          </div>
+        </div>
+        <div class="wrap"><table>
+          <tr><th>Status</th><th>Workflow · job</th><th class="hide-sm">Branch</th><th class="hide-sm">Runner</th><th>Time</th><th></th></tr>
+          ${r.jobs.map(j => `<tr>
+            <td>${jobPill(j)}</td>
+            <td><span class="muted">${esc(j.workflow)} #${esc(j.run_number)}</span> · <span class="job">${esc(j.name)}</span>
+                ${j.local ? "" : '<span class="tag">GitHub-hosted</span>'}</td>
+            <td class="hide-sm mono">${esc(j.branch)}</td>
+            <td class="hide-sm mono">${esc(j.runner) || '<span class="muted">–</span>'}</td>
+            <td class="num" data-job="${esc(j.id)}">${jobTime(j, now)}</td>
+            <td><a href="${safeUrl(j.url)}" target="_blank" rel="noopener">open ↗</a></td>
+          </tr>`).join("")}
+        </table></div></div>`;
+    }).join("")}</div>`).join("")
+    : `<div class="empty">No active jobs right now.</div>`;
+
+  // runner containers
+  const jobByRunner = Object.fromEntries(local.filter(j => j.runner).map(j => [j.runner, j]));
+  const cs = (data.containers || []).slice().sort((a, b) => b.created - a.created);
+  $("runners").innerHTML = cs.length ? `<div class="card"><div class="wrap"><table>
+      <tr><th>Container</th><th>Repo</th><th>State</th><th>Job</th><th>Age</th></tr>
+      ${cs.map(c => {
+        const j = jobByRunner[c.name];
+        return `<tr><td class="mono">${esc(c.name)}</td><td>${esc(c.repo)}</td>
+          <td>${c.status === "running" ? (j ? '<span class="pill p-run">busy</span>' : '<span class="pill p-start">idle / connecting</span>')
+                                       : `<span class="pill p-gray">${esc(c.status)}</span>`}</td>
+          <td>${j ? `${esc(j.workflow)} · ${esc(j.name)}` : '<span class="muted">–</span>'}</td>
+          <td class="num">${dur(now - c.created)}</td></tr>`;
+      }).join("")}</table></div></div>`
+    : `<div class="empty">No runner containers. Runners start automatically when a local job is queued.</div>`;
+
+  // recent
+  const rec = data.recent || [];
+  $("recent").innerHTML = rec.length ? `<div class="card"><div class="wrap"><table>
+      <tr><th>Result</th><th>Project</th><th>Workflow · job</th><th class="hide-sm">Branch</th><th>Duration</th><th>Finished</th><th></th></tr>
+      ${rec.map(j => {
+        const d = j.completed_at && j.started_at ? ts(j.completed_at) - ts(j.started_at) : null;
+        return `<tr><td>${conclPill(j.conclusion)}</td><td>${esc(j.repo)}</td>
+          <td><span class="muted">${esc(j.workflow)} #${esc(j.run_number)}</span> · ${esc(j.name)}</td>
+          <td class="hide-sm mono">${esc(j.branch)}</td><td class="num">${dur(d)}</td>
+          <td class="num">${j.completed_at ? ago(ts(j.completed_at)) : "–"}</td>
+          <td><a href="${safeUrl(j.url)}" target="_blank" rel="noopener">open ↗</a></td></tr>`;
+      }).join("")}</table></div></div>`
+    : `<div class="empty">Nothing finished since the dispatcher started.</div>`;
+
+  // events
+  const ev = data.events || [];
+  $("events").innerHTML = ev.length ? `<div class="card"><div class="wrap"><table>
+      <tr><th>When</th><th>Repo</th><th>Event</th></tr>
+      ${ev.map(e => `<tr><td class="num">${ago(e.time)}</td><td>${esc(e.repo)}</td>
+        <td><span class="pill ${e.level === "critical" ? "p-bad" : "p-gray"}">${esc(e.level)}</span> ${esc(e.message)}</td></tr>`).join("")}
+      </table></div></div>`
+    : `<div class="empty">None. No public repo has been refused or stopped.</div>`;
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/status", { cache: "no-store" });
+    if (r.ok) { data = await r.json(); lastFetchOk = Date.now() / 1000; }
+  } catch (e) { /* shown as stale */ }
+  render();
+}
+$("showHosted").addEventListener("change", render);
+poll();
+setInterval(poll, 3000);
+// tick the timers between polls without re-fetching
+setInterval(() => {
+  if (!data) return;
+  const now = Date.now() / 1000;
+  const jobs = Object.fromEntries((data.repos || []).flatMap(r => r.jobs).map(j => [String(j.id), j]));
+  document.querySelectorAll("td[data-job]").forEach(td => {
+    const j = jobs[td.dataset.job]; if (j) td.textContent = jobTime(j, now);
+  });
+}, 1000);
+</script>
+</body>
+</html>

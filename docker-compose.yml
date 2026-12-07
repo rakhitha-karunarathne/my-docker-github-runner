@@ -1,0 +1,32 @@
+name: gh-private-runner
+
+services:
+  dispatcher:
+    build: ./dispatcher
+    image: gh-runner-dispatcher:latest
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./secrets/tokens:/run/secrets/tokens:ro
+    # Dashboard: published on localhost only (no auth; read-only).
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8080}:${DASHBOARD_PORT:-8080}"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request; urllib.request.urlopen('http://localhost:%s/healthz' % os.environ.get('DASHBOARD_PORT','8080'), timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # Build-only: the image the dispatcher starts for each job.
+  # Build with:  docker compose --profile build-only build
+  runner-image:
+    build: ./runner
+    image: gh-runner:latest
+    profiles: ["build-only"]
