@@ -32,10 +32,20 @@ never be able to run code on the machine.
 | R-RUN-2 | Pick up a job only if its `runs-on` labels include the required label (`local-docker` by default) **and** all its labels are among the runner's labels. Jobs labelled only `self-hosted`, or with GitHub-hosted labels, are left alone. |
 | R-RUN-3 | Give each job its own short-lived runner container, registered with a **just-in-time (JIT)** configuration to **one repository**. It runs one job and is then removed. |
 | R-RUN-4 | Never let a runner container see the GitHub token. Runner containers receive only the one-time JIT configuration, and the entrypoint removes it from the environment before job steps run. |
-| R-RUN-5 | Limit concurrent runner containers to `MAX_RUNNERS` across all repos. Jobs beyond that wait locally ("waiting for free slot"). |
+| R-RUN-5 | Limit concurrent runner containers across all repos to the max runners setting (R-SET-1). Jobs beyond that wait locally ("waiting for free slot"). 0 starts no new runners. |
 | R-RUN-6 | Let jobs use Docker (`docker build`, `docker run`, buildx, compose) through the host Docker socket. |
 | R-RUN-7 | Clean up: remove finished runner containers and their registrations. Remove runners that sat idle for `IDLE_TIMEOUT_SECONDS`, and registrations whose container is gone. |
-| R-RUN-8 | Optional per-runner memory and CPU limits (`RUNNER_MEMORY`, `RUNNER_CPUS`). |
+| R-RUN-8 | Optional per-runner memory and CPU limits (R-SET-1). |
+
+### Runner settings
+
+| ID | Requirement |
+|---|---|
+| R-SET-1 | Three runner settings: max concurrent runners (0–64), memory per runner (a Docker size of at least 6m, or no limit) and CPUs per runner (a positive number, or no limit). |
+| R-SET-2 | The configuration file (`.env`: `MAX_RUNNERS`, `RUNNER_MEMORY`, `RUNNER_CPUS`) supplies the **defaults**. |
+| R-SET-3 | Owners can override each setting in the dashboard, and reset any of them to its default. Only owners can see or change them. |
+| R-SET-4 | Changes need no restart. They apply only to runners started afterwards; running runners keep their limits and are never stopped by a change. |
+| R-SET-5 | Validate every change before saving; save nothing if any value is invalid. Ignore an invalid or unreadable saved value and use the default. Record each change as a security event. |
 
 ### Private-only protection
 

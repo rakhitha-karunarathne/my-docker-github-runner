@@ -98,6 +98,7 @@
   .secret { font-size: 16px; letter-spacing: .04em; background: var(--gray-bg); border-radius: 8px; padding: 8px 10px;
             margin: 6px 0; user-select: all; word-break: break-all; }
   .wrapall { word-break: break-all; margin-top: 4px; }
+  .setinfo { margin-top: 2px; font-size: 12px; }
   .tempbox { margin-top: 14px; border: 1px solid var(--amber); background: var(--amber-bg); border-radius: 8px; padding: 10px; }
   label.toggle { font-size: 13px; color: var(--muted); user-select: none; cursor: pointer; }
   @media (max-width: 720px) { .hide-sm { display: none; } }
@@ -111,7 +112,7 @@
       <div class="sub">Private repos only · jobs labelled <span class="mono" id="req">local-docker</span></div>
     </div>
     <div class="sub"><span class="dot" id="dot"></span><span id="updated">connecting…</span>
-      <span class="who"><span id="user"></span> <button class="signout" id="pwOpen" type="button">change password</button> <button class="signout" id="tfaOpen" type="button">two-factor</button> <button class="signout" id="usersOpen" type="button" hidden>users</button> <button class="signout" id="signout" type="button">sign out</button></span></div>
+      <span class="who"><span id="user"></span> <button class="signout" id="pwOpen" type="button">change password</button> <button class="signout" id="tfaOpen" type="button">two-factor</button> <button class="signout" id="usersOpen" type="button" hidden>users</button> <button class="signout" id="settingsOpen" type="button" hidden>settings</button> <button class="signout" id="signout" type="button">sign out</button></span></div>
   </header>
 
   <div id="alerts"></div>
@@ -175,6 +176,29 @@
       <button type="button" id="tfaClose">Close</button>
       <button type="button" class="primary" id="tfaStart" hidden>Set up</button>
       <button type="submit" class="primary" id="tfaSubmit" hidden></button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="settingsDialog">
+  <form id="settingsForm">
+    <h3>Runner settings</h3>
+    <div class="sub">Defaults come from the configuration (<span class="mono">.env</span>). Changes apply to runners
+      started from now on; runners already running keep their limits.</div>
+    <label for="setMax">Max concurrent runners <span class="muted">(0 pauses new runners)</span></label>
+    <input id="setMax" type="number" min="0" max="64" step="1" required>
+    <div class="sub setinfo" id="infoMax"></div>
+    <label for="setMem">Memory per runner <span class="muted">(e.g. 512m, 4g; empty = no limit)</span></label>
+    <input id="setMem" placeholder="no limit" maxlength="20" autocomplete="off">
+    <div class="sub setinfo" id="infoMem"></div>
+    <label for="setCpus">CPUs per runner <span class="muted">(e.g. 2, 1.5; empty = no limit)</span></label>
+    <input id="setCpus" placeholder="no limit" maxlength="10" autocomplete="off" inputmode="decimal">
+    <div class="sub setinfo" id="infoCpus"></div>
+    <div id="settingsMsg" class="dmsg" role="status"></div>
+    <div class="row">
+      <button type="button" id="settingsReset">Reset all to defaults</button>
+      <button type="button" id="settingsClose">Close</button>
+      <button type="submit" class="primary">Save</button>
     </div>
   </form>
 </dialog>
@@ -256,7 +280,7 @@ function render() {
   const hosted = all.filter(j => !j.local).length;
   const containersUp = (data.containers || []).filter(c => c.status === "running").length;
   const served = Object.values(data.served || {}).reduce((a, b) => a + b, 0);
-  const max = data.max_runners || 1;
+  const max = data.max_runners ?? 1;
   const rates = Object.entries(data.rate || {}).filter(([, r]) => r && r.limit);
   const minRate = rates.length ? rates.reduce((m, [, r]) => Math.min(m, r.remaining / r.limit), 1) : null;
 
@@ -272,8 +296,8 @@ function render() {
 
   $("tiles").innerHTML = `
     <div class="tile"><div class="k">Runner slots in use</div>
-      <div class="v">${containersUp} <small>/ ${max}</small></div>
-      <div class="bar"><i style="width:${Math.min(100, containersUp / max * 100)}%"></i></div></div>
+      <div class="v">${containersUp} <small>/ ${max}${max === 0 ? " (paused)" : ""}</small></div>
+      <div class="bar"><i style="width:${max ? Math.min(100, containersUp / max * 100) : (containersUp ? 100 : 0)}%"></i></div></div>
     <div class="tile"><div class="k">Running locally</div><div class="v">${running}</div></div>
     <div class="tile"><div class="k">Queued locally</div><div class="v">${queuedLocal}
       ${waitingSlot ? `<small>(${waitingSlot} waiting for slot)</small>` : ""}</div></div>
@@ -374,6 +398,7 @@ async function poll() {
       data = await r.json(); lastFetchOk = Date.now() / 1000;
       $("user").textContent = data.user ? `${data.user}${data.role === "owner" ? " (owner)" : ""}` : "";
       $("usersOpen").hidden = data.role !== "owner";
+      $("settingsOpen").hidden = data.role !== "owner";
       if (data.must_change_password) { openPw(true); return; }
     }
   } catch (e) { /* shown as stale */ }
@@ -512,6 +537,51 @@ async function manage(body, confirmText) {
   await loadUsers();
   poll();  // our own role may have changed
 }
+// ---- runner settings (owners only) ----
+const SETTING_FIELDS = { max_runners: ["setMax", "infoMax"], runner_memory: ["setMem", "infoMem"],
+                         runner_cpus: ["setCpus", "infoCpus"] };
+let settingsShown = {};
+function showSettings(s) {
+  settingsShown = {};
+  for (const [key, [input, info]] of Object.entries(SETTING_FIELDS)) {
+    const v = s[key]; if (!v) continue;
+    $(input).value = v.value; settingsShown[key] = String(v.value);
+    const def = v.default === "" ? "no limit" : v.default;
+    $(info).textContent = v.overridden ? `Changed here. Default: ${def}.` : `Using the default (${def}).`;
+  }
+}
+async function loadSettings() {
+  const r = await fetch("/api/settings", { cache: "no-store" });
+  if (r.status === 401) { location.href = "/login?e=expired"; return; }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) return say("settingsMsg", j.message || `Failed (${r.status}).`, "err");
+  showSettings(j.settings || {});
+}
+async function saveSettings(body) {
+  const [ok, status, j] = await api("/api/settings", body);
+  say("settingsMsg", j.message || (ok ? "Saved." : `Failed (${status}).`), ok ? "ok" : "err");
+  if (ok && j.settings) showSettings(j.settings);
+  if (ok) poll();
+}
+$("settingsOpen").addEventListener("click", () => {
+  say("settingsMsg", ""); $("settingsDialog").showModal(); loadSettings();
+});
+$("settingsClose").addEventListener("click", () => $("settingsDialog").close());
+$("settingsReset").addEventListener("click", () => {
+  if (confirm("Use the configuration defaults for all runner settings?"))
+    saveSettings({ max_runners: null, runner_memory: null, runner_cpus: null });
+});
+$("settingsForm").addEventListener("submit", ev => {
+  ev.preventDefault();
+  const body = {};
+  const max = $("setMax").value.trim();
+  if (max !== settingsShown.max_runners) body.max_runners = Number(max);
+  if ($("setMem").value.trim() !== settingsShown.runner_memory) body.runner_memory = $("setMem").value.trim();
+  if ($("setCpus").value.trim() !== settingsShown.runner_cpus) body.runner_cpus = $("setCpus").value.trim();
+  if (!Object.keys(body).length) return say("settingsMsg", "Nothing changed.");
+  saveSettings(body);
+});
+
 $("usersOpen").addEventListener("click", () => {
   say("usersMsg", ""); $("tempBox").hidden = true; $("addUserForm").reset();
   $("usersDialog").showModal(); loadUsers();

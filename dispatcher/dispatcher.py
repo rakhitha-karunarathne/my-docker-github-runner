@@ -53,7 +53,8 @@ RUNNER_LABELS = [l.strip() for l in os.environ.get(
     "RUNNER_LABELS", "self-hosted,linux,x64,local-docker").split(",") if l.strip()]
 REQUIRED_LABEL = os.environ.get("REQUIRED_LABEL", "local-docker").strip().lower()
 NAME_PREFIX = os.environ.get("RUNNER_NAME_PREFIX", "ldr")
-MAX_RUNNERS = _env_int("MAX_RUNNERS", 4)
+MAX_RUNNERS = _env_int("MAX_RUNNERS", 4)   # default; owners can override it in the dashboard
+MAX_RUNNERS_LIMIT = 64
 POLL_SECONDS = _env_int("POLL_SECONDS", 15)
 REPO_REFRESH_SECONDS = _env_int("REPO_REFRESH_SECONDS", 600)
 # Adaptive polling: "hot" repos (active runs, or a recent push) are polled every
@@ -65,6 +66,7 @@ RUNS_PAGE = 50  # newest runs inspected per repo per poll
 IDLE_TIMEOUT_SECONDS = _env_int("IDLE_TIMEOUT_SECONDS", 900)
 WATCHDOG_SECONDS = _env_int("WATCHDOG_SECONDS", 20)
 WATCHDOG_FAIL_CLOSED_SECONDS = _env_int("WATCHDOG_FAIL_CLOSED_SECONDS", 300)
+# Defaults; owners can override these in the dashboard (empty = no limit)
 RUNNER_MEMORY = os.environ.get("RUNNER_MEMORY", "").strip()      # e.g. "4g"
 RUNNER_CPUS = os.environ.get("RUNNER_CPUS", "").strip()          # e.g. "2"
 
@@ -85,6 +87,8 @@ DASHBOARD_TOKEN_HOURS = float(os.environ.get("DASHBOARD_TOKEN_HOURS", "12"))
 # Seeded on first start when there are no users. Must be changed at first sign-in.
 DASHBOARD_DEFAULT_OWNER = os.environ.get("DASHBOARD_DEFAULT_OWNER", "admin").strip() or "admin"
 DASHBOARD_DEFAULT_PASSWORD = os.environ.get("DASHBOARD_DEFAULT_PASSWORD", "admin")
+# Settings changed in the dashboard (they override the defaults from the environment)
+DASHBOARD_SETTINGS_FILE = Path(os.environ.get("DASHBOARD_SETTINGS_FILE", "/run/secrets/dashboard/settings.json"))
 # HS256 key that signs dashboard sign-in tokens (JWT); created on first start
 DASHBOARD_JWT_KEY_FILE = Path(os.environ.get("DASHBOARD_JWT_KEY_FILE", "/run/secrets/dashboard/jwt.key"))
 # Set to true only when the dashboard is served over HTTPS (e.g. behind a proxy)
@@ -275,6 +279,155 @@ def kill_container(c) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Runtime settings: owners override environment defaults from the dashboard
+# --------------------------------------------------------------------------- #
+SETTINGS_LOCK = threading.Lock()
+MIN_RUNNER_MEMORY = 6 * 1024 ** 2          # Docker's minimum memory limit
+_MEM_UNITS = {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+
+
+def parse_memory(v: str) -> int | None:
+    """Bytes for a Docker-style size ("512m", "4g", "1073741824"), or None if invalid."""
+    m = re.fullmatch(r"\s*(\d+)\s*([bkmg]?)\s*", str(v), re.IGNORECASE)
+    return int(m.group(1)) * _MEM_UNITS[m.group(2).lower()] if m else None
+
+
+def _norm_max_runners(v):
+    if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_RUNNERS_LIMIT:
+        return v
+    raise ValueError(f"Max runners must be a whole number from 0 to {MAX_RUNNERS_LIMIT}.")
+
+
+def _norm_memory(v):
+    """"" = no limit, else a size such as 512m or 4g (at least 6m)."""
+    if v is None or str(v).strip() == "":
+        return ""
+    b = parse_memory(v)
+    if b is None or b < MIN_RUNNER_MEMORY:
+        raise ValueError("Memory per runner must be empty (no limit) or a size such as 512m or 4g, at least 6m.")
+    return str(v).strip().lower()
+
+
+def _norm_cpus(v):
+    """"" = no limit, else a positive number of CPUs such as 2 or 1.5."""
+    if v is None or str(v).strip() == "":
+        return ""
+    try:
+        f = float(str(v).strip())
+    except ValueError:
+        f = -1.0
+    if not (0.01 <= f <= 1024):
+        raise ValueError("CPUs per runner must be empty (no limit) or a number such as 2 or 1.5.")
+    return f"{f:g}"
+
+
+# key -> (default from the environment, normalizer that raises ValueError)
+RUNTIME_SETTINGS = {
+    "max_runners": (lambda: MAX_RUNNERS, _norm_max_runners),
+    "runner_memory": (lambda: RUNNER_MEMORY, _norm_memory),
+    "runner_cpus": (lambda: RUNNER_CPUS, _norm_cpus),
+}
+
+
+def load_settings(path: Path | None = None) -> dict:
+    """Overrides saved from the dashboard. Missing or unreadable file: no overrides."""
+    path = path or DASHBOARD_SETTINGS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        log.warning("settings: ignoring unreadable %s: %s", path, e)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(settings: dict, path: Path | None = None) -> None:
+    path = path or DASHBOARD_SETTINGS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def _override(settings: dict, key: str):
+    """The saved override for key if it is valid, else None."""
+    if key not in settings:
+        return None
+    try:
+        return RUNTIME_SETTINGS[key][1](settings[key])
+    except ValueError:
+        log.warning("settings: ignoring invalid %s=%r", key, settings[key])
+        return None
+
+
+def setting(key: str):
+    """Value in force: the dashboard override if set and valid, else the environment default.
+    Read every time, so changes apply without a restart."""
+    v = _override(load_settings(), key)
+    return RUNTIME_SETTINGS[key][0]() if v is None else v
+
+
+def max_runners() -> int:
+    return setting("max_runners")
+
+
+def runner_limits() -> dict:
+    """docker run kwargs for the memory and CPU limits in force (applied to new runners)."""
+    kwargs = {}
+    mem, cpus = setting("runner_memory"), setting("runner_cpus")
+    if mem:
+        kwargs["mem_limit"] = mem
+    if cpus:
+        kwargs["nano_cpus"] = int(float(cpus) * 1e9)
+    return kwargs
+
+
+def runner_settings() -> dict:
+    saved = load_settings()
+    out = {}
+    for key, (default, _) in RUNTIME_SETTINGS.items():
+        ov = _override(saved, key)
+        out[key] = {"value": default() if ov is None else ov, "default": default(),
+                    "overridden": ov is not None}
+    out["max_runners"].update(min=0, max=MAX_RUNNERS_LIMIT)
+    return {"settings": out}
+
+
+def update_settings(actor: str, changes: dict) -> tuple[int, dict]:
+    """Dashboard, owners only: {key: value} sets an override, {key: None} goes back to the
+    environment default. All changes are checked first; nothing is saved if one is invalid.
+    Lowering a limit never touches running jobs; it only applies to runners started later."""
+    unknown = [k for k in changes if k not in RUNTIME_SETTINGS]
+    if unknown or not changes:
+        return 400, {"message": "Unknown setting." if unknown else "Nothing to change."}
+    clean = {}
+    try:
+        for k, v in changes.items():
+            clean[k] = None if v is None else RUNTIME_SETTINGS[k][1](v)
+    except ValueError as e:
+        return 400, {"message": str(e)}
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        for k, v in clean.items():
+            if v is None:
+                settings.pop(k, None)
+            else:
+                settings[k] = v
+        try:
+            save_settings(settings)
+        except OSError as e:
+            log.error("settings: can't write %s: %s", DASHBOARD_SETTINGS_FILE, e)
+            return 500, {"message": "Can't save: the settings file isn't writable by the dispatcher "
+                                    "(is the secrets/dashboard mount read-only?)."}
+    show = lambda k, v: "default" if v is None else (repr(v) if v != "" else "no limit")
+    what = ", ".join(f"{k}={show(k, v)}" for k, v in clean.items())
+    log.warning("settings: %s set %s", actor, what)
+    add_event("info", "dashboard", f"{actor} changed runner settings: {what}")
+    return 200, dict(runner_settings(), message="Saved. New limits apply to runners started from now on.")
+
+
+# --------------------------------------------------------------------------- #
 # Watchdog: stop runners of repos that are no longer private
 # --------------------------------------------------------------------------- #
 def watchdog_verdict(gh: "GitHub | None", full: str, first_fail: dict, now: float) -> str | None:
@@ -349,7 +502,7 @@ class Dispatcher:
         self.recent: deque = deque(maxlen=30)
         self.pending_deletes: deque = deque()  # (owner, repo, runner_id) from dashboard kills
         self.snapshot: dict = {"generated_at": 0, "repos": [], "containers": [], "recent": [],
-                               "events": [], "served": {}, "rate": {}, "max_runners": MAX_RUNNERS,
+                               "events": [], "served": {}, "rate": {}, "max_runners": max_runners(),
                                "poll_seconds": POLL_SECONDS}
         try:
             self.dk.images.get(RUNNER_IMAGE)
@@ -452,7 +605,8 @@ class Dispatcher:
                 log.info("deleting orphan runner registration %s on %s", r["name"], full)
                 gh.delete_runner(full, r["id"])
         idle = sum(1 for r in ours if str(r["id"]) in live_ids and not r.get("busy"))
-        need = min(len(queued) - idle, MAX_RUNNERS - active)
+        limit = max_runners()
+        need = min(len(queued) - idle, limit - active)
         spawned = 0
         for _ in range(max(0, need)):
             if not self.spawn(gh, full):
@@ -462,7 +616,7 @@ class Dispatcher:
             j["phase"] = "runner starting" if i < idle + spawned else "waiting for free slot"
         if len(queued) - idle > spawned:
             log.info("%s: %d job(s) waiting (max %d concurrent runners)",
-                     full, len(queued) - idle - spawned, MAX_RUNNERS)
+                     full, len(queued) - idle - spawned, limit)
         return spawned
 
     def spawn(self, gh: GitHub, full: str) -> bool:
@@ -481,11 +635,7 @@ class Dispatcher:
             "labels": RUNNER_LABELS, "work_folder": "_work",
         })
         rid = resp["runner"]["id"]
-        kwargs = {}
-        if RUNNER_MEMORY:
-            kwargs["mem_limit"] = RUNNER_MEMORY
-        if RUNNER_CPUS:
-            kwargs["nano_cpus"] = int(float(RUNNER_CPUS) * 1e9)
+        kwargs = runner_limits()
         try:
             self.dk.containers.run(
                 RUNNER_IMAGE, detach=True, name=name,
@@ -541,7 +691,7 @@ class Dispatcher:
             "generated_at": time.time(),
             "cycle_seconds": round(cycle_seconds, 2),
             "poll_seconds": POLL_SECONDS,
-            "max_runners": MAX_RUNNERS,
+            "max_runners": max_runners(),
             "labels": RUNNER_LABELS,
             "required_label": REQUIRED_LABEL,
             "served": {o: len(r) for o, r in self.repos.items()},
@@ -1195,7 +1345,8 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
 
     # JSON POST endpoints -> allowed while the user still has to replace a temporary password?
     JSON_POSTS = {"/api/kill": False, "/api/password": True, "/api/totp/start": False,
-                  "/api/totp/enable": False, "/api/totp/disable": False, "/api/users": False}
+                  "/api/totp/enable": False, "/api/totp/disable": False, "/api/users": False,
+                  "/api/settings": False}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # keep dispatcher logs clean
@@ -1293,6 +1444,11 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
             if path == "/api/users":
                 code, out = manage_user(user, arg("action"), arg("user"), arg("role") or "user")
                 return self._json(code, out)
+            if path == "/api/settings":
+                if u["role"] != "owner":
+                    return self._json(403, {"message": "Only owners can change settings."})
+                code, out = update_settings(user, body)
+                return self._json(code, out)
             try:
                 code, msg = force_kill_runner(dk(), arg("container"), d.pending_deletes, user)
             except Exception as e:
@@ -1342,7 +1498,7 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                 if not c:
                     return self._redirect("/login")
                 return self._send(200, (WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
-            if path not in ("/api/status", "/api/users"):
+            if path not in ("/api/status", "/api/users", "/api/settings"):
                 return self._send(404, b"not found", "text/plain")
             if not c:
                 return self._json(401, {"message": "sign in first"})
@@ -1353,6 +1509,10 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                 if u["role"] != "owner" or u["must_change"]:
                     return self._json(403, {"message": "Only owners can manage users."})
                 return self._json(200, {"users": list_users_public(load_users())})
+            if path == "/api/settings":
+                if u["role"] != "owner" or u["must_change"]:
+                    return self._json(403, {"message": "Only owners can change settings."})
+                return self._json(200, runner_settings())
             if u["must_change"]:  # nothing else until the temporary password is replaced
                 return self._json(200, dict(me, now=time.time()))
             snap = dict(d.snapshot, now=time.time(), watchdog_alive=wd.is_alive(), **me)
@@ -1458,8 +1618,9 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] in USER_COMMANDS:
         sys.exit(users_cli(sys.argv[1], sys.argv[2:]))
     private_rule_self_test()
-    log.info("labels=%s required=%s max_runners=%d image=%s",
-             RUNNER_LABELS, REQUIRED_LABEL, MAX_RUNNERS, RUNNER_IMAGE)
+    log.info("labels=%s required=%s max_runners=%d memory=%s cpus=%s image=%s",
+             RUNNER_LABELS, REQUIRED_LABEL, max_runners(), setting("runner_memory") or "no limit",
+             setting("runner_cpus") or "no limit", RUNNER_IMAGE)
     tokens = load_tokens()
     d = Dispatcher(tokens)
 

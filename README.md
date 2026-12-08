@@ -134,7 +134,8 @@ the `add-user` command. The same goes for a password an owner resets.
   makes a user an owner (or an owner a normal user), resets passwords, turns off
   someone's two-factor sign-in (for example after they lose their phone), and
   removes users. There is always at least one owner, and owners can't remove
-  themselves.
+  themselves. Owners also get the **settings** button: see
+  [Runner settings](#runner-settings).
 - **User:** sees the dashboard, can force-kill runners, and manages their own
   account.
 
@@ -195,6 +196,23 @@ host name and `DASHBOARD_COOKIE_SECURE=true`. Change the default owner's
 password before you expose it.
 
 Force kills and user changes are logged with the username that made them.
+
+### Runner settings
+
+Owners can change these in the dashboard (**settings**) without a restart:
+
+| Setting | Default from `.env` | Values |
+|---|---|---|
+| Max concurrent runners | `MAX_RUNNERS` | 0 to 64; 0 pauses new runners |
+| Memory per runner | `RUNNER_MEMORY` | a size such as `512m` or `4g` (at least `6m`), or empty for no limit |
+| CPUs per runner | `RUNNER_CPUS` | a number such as `2` or `1.5`, or empty for no limit |
+
+- The values in `.env` are the defaults. A value changed in the dashboard
+  overrides its default, and **Reset all to defaults** goes back to `.env`.
+- Changes apply to runners started afterwards. Runners already running keep the
+  limits they started with, and lowering the max never stops a running job.
+- Overrides are saved in `secrets/dashboard/settings.json`. Delete that file to
+  go back to the `.env` values.
 
 ## How polling works
 

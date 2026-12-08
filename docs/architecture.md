@@ -107,7 +107,7 @@ sequenceDiagram
   M->>G: GET .../runs/{id}/jobs (unfinished runs only, ETag)
   Note over M: jobs whose labels include local-docker<br/>and fit the runner labels (R-RUN-2)
   M->>G: GET /repos/{r}/actions/runners
-  Note over M: delete orphan registrations, count idle runners,<br/>need = min(queued − idle, MAX_RUNNERS − active)
+  Note over M: delete orphan registrations, count idle runners,<br/>need = min(queued − idle, max_runners() − active)
   M->>G: GET /repos/{r} (no-cache): live visibility check (R-PRIV-2)
   alt not private or error
     M-->>M: refuse, log a security event, drop the repo
@@ -179,6 +179,8 @@ Every `WATCHDOG_SECONDS` the watchdog:
 | POST | `/api/totp/disable` | yes | `{password, code}` |
 | POST | `/api/users` | owner | `{action: add\|reset\|role\|totp_off\|remove, user, role}` |
 | POST | `/api/kill` | yes | `{container}`, force-kill one runner |
+| GET | `/api/settings` | owner | runner settings: value, default and whether it is overridden |
+| POST | `/api/settings` | owner | `{max_runners, runner_memory, runner_cpus}`; `null` resets one to its default |
 
 Every request first passes a **Host allow-list** check (localhost and
 `DASHBOARD_ALLOWED_HOSTS`). Every POST also passes an **Origin** check. Signed-in
@@ -252,7 +254,23 @@ that lock, against the file's current contents (R-AUTH-7, R-AUTH-8). If the
 file can't be written (for example a read-only mount), the change fails with a
 message that points to the commands.
 
-### 4.5 Front end
+### 4.5 Runner settings
+
+`max_runners`, `runner_memory` and `runner_cpus` come from the environment as
+defaults. Owners override them through `/api/settings`. The overrides are saved
+to `secrets/dashboard/settings.json` (`DASHBOARD_SETTINGS_FILE`) under
+`SETTINGS_LOCK`, with an atomic write.
+
+- **No restart:** `setting(key)` re-reads the file each time. `handle_repo` uses
+  `max_runners()` for capacity, and `spawn` uses `runner_limits()` for Docker's
+  `mem_limit` and `nano_cpus`.
+- **Running runners are untouched:** a change affects only runners started
+  after it, and lowering the max never stops a running job (R-SET-4).
+- **Validation:** all changes are checked before anything is saved. A value
+  that is invalid or unreadable in the file is ignored, and the default is used
+  (R-SET-5).
+
+### 4.6 Front end
 
 `index.html` is a single page with no framework or external assets; the CSP
 allows `'self'` only. It polls `/api/status` every 3 s and renders the
@@ -268,6 +286,7 @@ cookie.
 | GitHub tokens | `secrets/tokens/<owner>.txt`, mounted read-only | Never passed to runners. |
 | Users | `secrets/dashboard/users.txt`, mounted read-write | `name:scrypt$N$r$p$salt$hash[:totp=BASE32][:role=owner][:change=1]`, one line per user. scrypt N=2^14, r=8, p=1, a 16-byte salt, a 32-byte key. |
 | Token signing key | `secrets/dashboard/jwt.key` | Base64 of 32 random bytes. |
+| Runner setting overrides | `secrets/dashboard/settings.json` | Only the settings changed in the dashboard; the rest use `.env`. |
 | Repo list, job state, ETag cache, recent jobs | dispatcher memory | Rebuilt after a restart. |
 | Security events | memory, the last 50 | Also written to the dispatcher log. |
 
@@ -295,6 +314,8 @@ All settings come from environment variables (see `.env.example`):
 
 - **Runners:** `RUNNER_LABELS`, `REQUIRED_LABEL`, `MAX_RUNNERS`, `RUNNER_IMAGE`,
   `RUNNER_NAME_PREFIX`, `RUNNER_MEMORY`, `RUNNER_CPUS`, `IDLE_TIMEOUT_SECONDS`.
+  `MAX_RUNNERS`, `RUNNER_MEMORY` and `RUNNER_CPUS` are defaults that owners can
+  override at runtime (section 4.5).
 - **Polling:** `POLL_SECONDS`, `IDLE_POLL_SECONDS`, `HOT_HOLD_SECONDS`,
   `REPO_REFRESH_SECONDS`.
 - **Watchdog:** `WATCHDOG_SECONDS`, `WATCHDOG_FAIL_CLOSED_SECONDS`.
