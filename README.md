@@ -120,7 +120,7 @@ two-factor sign-in (TOTP).
 an **owner** called `admin` with the password `admin`. You can change both
 before the first start with `DASHBOARD_DEFAULT_OWNER` and
 `DASHBOARD_DEFAULT_PASSWORD` in `.env`. Sign in at http://localhost:8080 right
-away: you must choose a new password (at least 12 characters) before anything
+away: you must choose a new password (at least 8 characters) before anything
 else works. Until you do, anyone who can open the dashboard on this PC can
 take the account, so do it first.
 
