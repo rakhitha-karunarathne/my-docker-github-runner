@@ -739,6 +739,75 @@ class ManageUsers(TempUsers):
         self.assertEqual(D.manage_user("alice", "role", "alice", "user")[0], 200)
 
 
+class RuntimeSettings(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "settings.json"
+        self.patches = [mock.patch.object(D, "DASHBOARD_SETTINGS_FILE", self.path),
+                        mock.patch.object(D, "MAX_RUNNERS", 4),
+                        mock.patch.object(D, "RUNNER_MEMORY", "4g"),
+                        mock.patch.object(D, "RUNNER_CPUS", "")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_environment_values_are_the_defaults(self):
+        self.assertEqual((D.max_runners(), D.setting("runner_memory"), D.setting("runner_cpus")), (4, "4g", ""))
+        self.assertEqual(D.runner_limits(), {"mem_limit": "4g"})
+        view = D.runner_settings()["settings"]
+        self.assertFalse(any(v["overridden"] for v in view.values()))
+
+    def test_overrides_win_and_reset_goes_back_to_default(self):
+        code, out = D.update_settings("alice", {"max_runners": 2, "runner_memory": "512M", "runner_cpus": "1.50"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual((D.max_runners(), D.setting("runner_memory"), D.setting("runner_cpus")), (2, "512m", "1.5"))
+        self.assertEqual(D.runner_limits(), {"mem_limit": "512m", "nano_cpus": 1_500_000_000})
+        self.assertTrue(out["settings"]["max_runners"]["overridden"])
+        self.assertEqual(D.update_settings("alice", {"max_runners": None})[0], 200)
+        self.assertEqual(D.max_runners(), 4)
+        self.assertEqual(D.setting("runner_memory"), "512m")      # other overrides stay
+
+    def test_empty_means_no_limit_even_if_the_default_has_one(self):
+        self.assertEqual(D.update_settings("alice", {"runner_memory": ""})[0], 200)
+        self.assertEqual(D.runner_limits(), {})
+        self.assertTrue(D.runner_settings()["settings"]["runner_memory"]["overridden"])
+
+    def test_zero_runners_pauses(self):
+        self.assertEqual(D.update_settings("alice", {"max_runners": 0})[0], 200)
+        self.assertEqual(D.max_runners(), 0)
+
+    def test_invalid_values_save_nothing(self):
+        for bad in [{"max_runners": -1}, {"max_runners": 65}, {"max_runners": 1.5}, {"max_runners": True},
+                    {"max_runners": "3"}, {"runner_memory": "lots"}, {"runner_memory": "1m"},
+                    {"runner_cpus": "0"}, {"runner_cpus": "two"}, {"nope": 1}, {},
+                    {"max_runners": 2, "runner_cpus": "-1"}]:
+            self.assertEqual(D.update_settings("alice", bad)[0], 400, bad)
+        self.assertFalse(self.path.exists())
+
+    def test_bad_file_falls_back_to_defaults(self):
+        self.path.write_text("{not json")
+        self.assertEqual(D.max_runners(), 4)
+        self.path.write_text(json.dumps({"max_runners": 999, "runner_memory": "x"}))
+        self.assertEqual((D.max_runners(), D.setting("runner_memory")), (4, "4g"))
+
+    def test_unwritable_file_reports_error(self):
+        with mock.patch.object(D, "save_settings", side_effect=OSError("read-only file system")):
+            self.assertEqual(D.update_settings("alice", {"max_runners": 2})[0], 500)
+
+    def test_dispatch_uses_the_limit_in_force(self):
+        D.update_settings("alice", {"max_runners": 1})
+        d, gh, queued = HandleRepo._setup(HandleRepo(), n_queued=3)
+        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 1)
+        D.update_settings("alice", {"max_runners": 0})
+        d, gh, queued = HandleRepo._setup(HandleRepo(), n_queued=2)
+        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 0)
+        self.assertTrue(all(j["phase"] == "waiting for free slot" for j in queued))
+
+
 class Dashboard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -750,7 +819,8 @@ class Dashboard(unittest.TestCase):
                                    "carol": D.new_user(h), "dave": D.new_user(h)})
         cls.patches = [mock.patch.object(D, "DASHBOARD_PORT", cls.port),
                        mock.patch.object(D, "DASHBOARD_USERS_FILE", users_file),
-                       mock.patch.object(D, "DASHBOARD_JWT_KEY_FILE", Path(cls.tmp.name) / "jwt.key")]
+                       mock.patch.object(D, "DASHBOARD_JWT_KEY_FILE", Path(cls.tmp.name) / "jwt.key"),
+                       mock.patch.object(D, "DASHBOARD_SETTINGS_FILE", Path(cls.tmp.name) / "settings.json")]
         cls.dk = mock.Mock()
         cls.dk.containers.list.return_value = [runner_container("ldr-r-live")]
         cls.patches.append(mock.patch.object(D.docker, "from_env", return_value=cls.dk))
@@ -982,6 +1052,20 @@ class Dashboard(unittest.TestCase):
         self.assertTrue(self.status(c)["totp"])
         self.assertEqual(self.login("tom", PASSWORD + "!")[2]["Location"], "/login?e=bad")   # code needed now
         self.assertEqual(self.login("tom", PASSWORD + "!", code=D.totp_code(secret, step + 1))[2]["Location"], "/")
+
+    def test_settings_api_is_owner_only_and_validated(self):
+        code, body, _ = self.get("/api/settings")
+        self.assertEqual(code, 200)
+        self.assertIn("max_runners", json.loads(body)["settings"])
+        bob = self.login_cookie("bob", PASSWORD)
+        self.assertEqual(self.get("/api/settings", cookie=bob)[0], 403)
+        self.assertEqual(self.call(bob, "/api/settings", {"max_runners": 1})[0], 403)
+        self.assertEqual(self.call(self.cookie, "/api/settings", {"max_runners": "many"})[0], 400)
+        code, out, _ = self.call(self.cookie, "/api/settings", {"max_runners": 3, "runner_cpus": "2"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(json.loads(self.get("/api/settings")[1])["settings"]["runner_cpus"]["value"], "2")
+        self.assertEqual(self.call(self.cookie, "/api/settings",
+                                   {"max_runners": None, "runner_cpus": None})[0], 200)
 
     def test_foreign_host_rejected(self):
         self.assertEqual(self.get("/api/status", host="evil.example")[0], 403)
