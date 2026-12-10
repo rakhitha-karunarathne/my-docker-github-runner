@@ -27,9 +27,61 @@ services:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
 
+  # Caching HTTP/HTTPS proxy for the runners. Runners send their downloads
+  # through it (the dispatcher finds it by container name on the default bridge
+  # network), so a file is fetched upstream once and then served from here.
+  # Not published on any host port.
+  proxy:
+    build: ./proxy
+    image: gh-runner-proxy:latest
+    container_name: ${RUNNER_NAME_PREFIX:-ldr}-proxy
+    network_mode: bridge
+    restart: unless-stopped
+    environment:
+      PROXY_CACHE_MB: ${PROXY_CACHE_MB:-50000}
+      PROXY_MEMORY_CACHE_MB: ${PROXY_MEMORY_CACHE_MB:-256}
+      PROXY_NO_BUMP: ${PROXY_NO_BUMP:-}
+    volumes:
+      - proxy-cache:/var/spool/squid
+      - proxy-ca:/var/lib/ldr-proxy/ca          # CA private key: never leaves this container
+      - proxy-cert:/var/lib/ldr-proxy/public    # CA certificate: mounted read-only into runners
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # Docker Hub pull-through mirror on this machine (localhost only). Point Docker
+  # at it with "registry-mirrors": ["http://localhost:5000"] in the Docker Engine
+  # settings; then each image (mariadb, testcontainers, ...) is pulled from
+  # Docker Hub once and every later pull is served from the local copy.
+  registry-mirror:
+    image: registry:3
+    container_name: ${RUNNER_NAME_PREFIX:-ldr}-registry-mirror
+    restart: unless-stopped
+    environment:
+      REGISTRY_PROXY_REMOTEURL: https://registry-1.docker.io
+      REGISTRY_PROXY_TTL: ${REGISTRY_MIRROR_TTL:-2160h}
+      OTEL_TRACES_EXPORTER: none
+    ports:
+      - "127.0.0.1:${REGISTRY_MIRROR_PORT:-5000}:5000"
+    volumes:
+      - registry-cache:/var/lib/registry
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
   # Build-only: the image the dispatcher starts for each job.
   # Build with:  docker compose --profile build-only build
   runner-image:
     build: ./runner
     image: gh-runner:latest
     profiles: ["build-only"]
+
+volumes:
+  proxy-cache:
+    name: ${RUNNER_NAME_PREFIX:-ldr}-proxy-cache
+  proxy-ca:
+    name: ${RUNNER_NAME_PREFIX:-ldr}-proxy-ca
+  proxy-cert:
+    name: ${RUNNER_NAME_PREFIX:-ldr}-proxy-cert
+  registry-cache:
+    name: ${RUNNER_NAME_PREFIX:-ldr}-registry-cache

@@ -64,6 +64,8 @@ IDLE_POLL_SECONDS = _env_int("IDLE_POLL_SECONDS", 120)
 HOT_HOLD_SECONDS = _env_int("HOT_HOLD_SECONDS", 1800)
 RUNS_PAGE = 50  # newest runs inspected per repo per poll
 IDLE_TIMEOUT_SECONDS = _env_int("IDLE_TIMEOUT_SECONDS", 900)
+# While paused, a runner that has been up this long without taking a job is removed.
+PAUSED_IDLE_SECONDS = 60
 WATCHDOG_SECONDS = _env_int("WATCHDOG_SECONDS", 20)
 WATCHDOG_FAIL_CLOSED_SECONDS = _env_int("WATCHDOG_FAIL_CLOSED_SECONDS", 300)
 # Defaults; owners can override these in the dashboard (empty = no limit)
@@ -86,6 +88,16 @@ CACHE_MOUNTS = {
     "m2": "/home/runner/.m2",                   # Maven
     "android-sdk": "/opt/android-sdk",          # SDK packages Gradle installs (NDK, ...)
 }
+# Caching proxy (the "proxy" compose service): runners send HTTP/HTTPS through it,
+# so files any job downloads are fetched upstream once and then served from its
+# cache. Its container sits on Docker's default bridge network, like the runners,
+# and is found by name at every runner start; if it isn't running, runners start
+# without it. Set CACHE_PROXY=false to turn off.
+CACHE_PROXY = os.environ.get("CACHE_PROXY", "true").strip().lower() not in ("0", "false", "no", "off")
+CACHE_PROXY_CONTAINER = os.environ.get("CACHE_PROXY_CONTAINER", f"{NAME_PREFIX}-proxy").strip()
+CACHE_PROXY_CERT_VOLUME = os.environ.get("CACHE_PROXY_CERT_VOLUME", f"{NAME_PREFIX}-proxy-cert").strip()
+CACHE_PROXY_PORT = 3128
+CACHE_PROXY_CERT_DIR = "/etc/ldr-proxy"
 
 # container labels
 L_APP = "gh-dispatcher"
@@ -309,6 +321,19 @@ def cache_volume(full: str, vol: str, slot: int) -> str:
     return f"{CACHE_VOLUME_PREFIX}-{owner}_{repo}-{vol}-{slot}".lower()
 
 
+def cache_proxy_url(dk: docker.DockerClient) -> str | None:
+    """http://<ip>:3128 of the running caching proxy on the default bridge, or None."""
+    try:
+        c = dk.containers.get(CACHE_PROXY_CONTAINER)
+        if c.status != "running":
+            return None
+        ip = c.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
+    except Exception as e:
+        log.debug("caching proxy %s: %s", CACHE_PROXY_CONTAINER, e)
+        return None
+    return f"http://{ip}:{CACHE_PROXY_PORT}" if ip else None
+
+
 def kill_container(c) -> None:
     try:
         c.kill()
@@ -363,8 +388,15 @@ def _norm_cpus(v):
     return f"{f:g}"
 
 
+def _norm_paused(v):
+    if isinstance(v, bool):
+        return v
+    raise ValueError("Paused must be true or false.")
+
+
 # key -> (default from the environment, normalizer that raises ValueError)
 RUNTIME_SETTINGS = {
+    "paused": (lambda: False, _norm_paused),
     "max_runners": (lambda: MAX_RUNNERS, _norm_max_runners),
     "runner_memory": (lambda: RUNNER_MEMORY, _norm_memory),
     "runner_cpus": (lambda: RUNNER_CPUS, _norm_cpus),
@@ -412,6 +444,12 @@ def setting(key: str):
 
 def max_runners() -> int:
     return setting("max_runners")
+
+
+def paused() -> bool:
+    """Paused: no new runners are started, so no new jobs are taken; running jobs finish.
+    Kept in the settings file, so it survives a dispatcher restart (e.g. while deploying)."""
+    return setting("paused")
 
 
 def runner_limits() -> dict:
@@ -463,10 +501,21 @@ def update_settings(actor: str, changes: dict) -> tuple[int, dict]:
             return 500, {"message": "Can't save: the settings file isn't writable by the dispatcher "
                                     "(is the secrets/dashboard mount read-only?)."}
     show = lambda k, v: "default" if v is None else (repr(v) if v != "" else "no limit")
-    what = ", ".join(f"{k}={show(k, v)}" for k, v in clean.items())
-    log.warning("settings: %s set %s", actor, what)
-    add_event("info", "dashboard", f"{actor} changed runner settings: {what}")
-    return 200, dict(runner_settings(), message="Saved. New limits apply to runners started from now on.")
+    pause = clean.pop("paused", "unchanged")
+    if pause != "unchanged":
+        what = "paused new jobs" if pause else "resumed new jobs"
+        log.warning("settings: %s %s", actor, what)
+        add_event("info", "dashboard", f"{actor} {what}")
+    if clean:
+        what = ", ".join(f"{k}={show(k, v)}" for k, v in clean.items())
+        log.warning("settings: %s set %s", actor, what)
+        add_event("info", "dashboard", f"{actor} changed runner settings: {what}")
+    if not clean:
+        message = ("Paused: no new jobs are taken. Running jobs finish normally." if pause
+                   else "Resumed: queued jobs will be picked up.")
+    else:
+        message = "Saved. New limits apply to runners started from now on."
+    return 200, dict(runner_settings(), paused=paused(), message=message)
 
 
 # --------------------------------------------------------------------------- #
@@ -585,6 +634,7 @@ class Dispatcher:
 
     # ---- cleanup -------------------------------------------------------- #
     def reap(self) -> None:
+        hold = paused()
         while self.pending_deletes:
             owner, full, rid = self.pending_deletes.popleft()
             gh = self.ghs.get(owner)
@@ -601,11 +651,13 @@ class Dispatcher:
                 kill_container(c)
                 if gh and rid:
                     gh.delete_runner(full, rid)
-            elif now - float(c.labels.get(L_CREATED, now)) > IDLE_TIMEOUT_SECONDS and gh and rid:
+            elif gh and rid and now - float(c.labels.get(L_CREATED, now)) > (
+                    PAUSED_IDLE_SECONDS if hold else IDLE_TIMEOUT_SECONDS):
                 try:
                     r = gh._req("GET", f"/repos/{full}/actions/runners/{rid}")
                     if r.status_code == 404 or (r.ok and not r.json().get("busy")):
-                        log.info("runner %s idle for >%ss, removing", c.name, IDLE_TIMEOUT_SECONDS)
+                        log.info("runner %s idle%s, removing", c.name,
+                                 " while paused" if hold else f" for >{IDLE_TIMEOUT_SECONDS}s")
                         kill_container(c)
                         gh.delete_runner(full, rid)
                 except RateLimited:
@@ -647,6 +699,10 @@ class Dispatcher:
                 log.info("deleting orphan runner registration %s on %s", r["name"], full)
                 gh.delete_runner(full, r["id"])
         idle = sum(1 for r in ours if str(r["id"]) in live_ids and not r.get("busy"))
+        if paused():
+            for j in queued:
+                j["phase"] = "paused"
+            return 0
         limit = max_runners()
         need = min(len(queued) - idle, limit - active)
         spawned = 0
@@ -686,10 +742,19 @@ class Dispatcher:
             labels[L_CACHE_SLOT] = str(slot)
             for vol, path in CACHE_MOUNTS.items():
                 volumes[cache_volume(full, vol, slot)] = {"bind": path, "mode": "rw"}
+        environment = {"JIT_CONFIG": resp["encoded_jit_config"]}
+        if CACHE_PROXY:
+            proxy = cache_proxy_url(self.dk)
+            if proxy:
+                environment["LDR_PROXY"] = proxy
+                volumes[CACHE_PROXY_CERT_VOLUME] = {"bind": CACHE_PROXY_CERT_DIR, "mode": "ro"}
+            else:
+                log.warning("caching proxy %s is not running: %s runs without it",
+                            CACHE_PROXY_CONTAINER, name)
         try:
             self.dk.containers.run(
                 RUNNER_IMAGE, detach=True, name=name,
-                environment={"JIT_CONFIG": resp["encoded_jit_config"]},
+                environment=environment,
                 labels=labels,
                 volumes=volumes,
                 group_add=[str(self.sock_gid)],
@@ -741,6 +806,7 @@ class Dispatcher:
             "cycle_seconds": round(cycle_seconds, 2),
             "poll_seconds": POLL_SECONDS,
             "max_runners": max_runners(),
+            "paused": paused(),
             "labels": RUNNER_LABELS,
             "required_label": REQUIRED_LABEL,
             "served": {o: len(r) for o, r in self.repos.items()},
@@ -1564,7 +1630,7 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                 return self._json(200, runner_settings())
             if u["must_change"]:  # nothing else until the temporary password is replaced
                 return self._json(200, dict(me, now=time.time()))
-            snap = dict(d.snapshot, now=time.time(), watchdog_alive=wd.is_alive(), **me)
+            snap = dict(d.snapshot, now=time.time(), watchdog_alive=wd.is_alive(), paused=paused(), **me)
             self._send(200, json.dumps(snap).encode(), "application/json")
 
     srv = ThreadingHTTPServer(("0.0.0.0", DASHBOARD_PORT), Handler)

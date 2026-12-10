@@ -28,6 +28,8 @@ flowchart LR
     end
     R1[gh-runner<br/>job A]
     R2[gh-runner<br/>job B]
+    Proxy[proxy<br/>Squid cache]
+    Mirror[registry-mirror<br/>127.0.0.1:5000]
     Sock[/var/run/docker.sock/]
     Tok[(secrets/tokens/*.txt<br/>read-only)]
     Dash[(secrets/dashboard/<br/>users.txt, jwt.key)]
@@ -41,6 +43,10 @@ flowchart LR
   Web -- force kill --> Sock
   Sock --- R1 & R2
   R1 & R2 -- long poll --> Actions
+  R1 & R2 -- downloads --> Proxy
+  Proxy -- cache misses --> Internet[(Maven, Gradle, npm,<br/>GitHub releases, ...)]
+  Sock -. image pulls .-> Mirror
+  Mirror -- cache misses --> Hub[(Docker Hub)]
   Main --- Tok
   Web --- Dash
 ```
@@ -57,7 +63,8 @@ The dashboard port is published on `127.0.0.1` only (R-SEC-8).
 | `dispatcher/web/login.html` | The sign-in page; the server fills in its message. |
 | `dispatcher/tests/test_dispatcher.py` | Unit tests; GitHub and Docker are faked. |
 | `runner/Dockerfile`, `runner/entrypoint.sh` | The runner image: `actions-runner` plus docker compose, JDK 21 and the Android SDK in `/opt/android-sdk`; the entrypoint starts `run.sh --jitconfig`. |
-| `docker-compose.yml` | The dispatcher service and the build-only runner image. |
+| `proxy/` | The caching proxy image: Squid with OpenSSL, its config, an entrypoint that creates its CA, and the store-ID helper for GitHub release assets. |
+| `docker-compose.yml` | The dispatcher, the caching proxy, the Docker Hub mirror (`registry:3`), and the build-only runner image. |
 | `secrets/tokens/<owner>.txt` | Fine-grained GitHub tokens, one per owner (git-ignored). |
 | `secrets/dashboard/` | `users.txt` and `jwt.key` (git-ignored, created at runtime). |
 
@@ -129,6 +136,12 @@ sequenceDiagram
   `entrypoint.sh` unsets before `exec run.sh` (R-RUN-4).
 - **Docker access:** the runner mounts the host socket and gets the socket's
   group id, which the dispatcher reads at startup (R-RUN-6).
+- **Caching proxy:** if the `<prefix>-proxy` container is running, the runner
+  gets `LDR_PROXY=http://<its bridge IP>:3128` and the proxy's CA certificate
+  (volume `<prefix>-proxy-cert` on `/etc/ldr-proxy`, read-only). The entrypoint
+  trusts the CA, sets the proxy variables and `JAVA_TOOL_OPTIONS`, and unsets
+  `LDR_PROXY`. If the proxy isn't running, or setting it up fails, the job runs
+  without it.
 - **Reap** (each cycle): it removes exited, dead and stuck "created" containers
   and deletes their registrations. It removes runners still idle after
   `IDLE_TIMEOUT_SECONDS`, and processes `pending_deletes` (R-RUN-7).
@@ -180,7 +193,7 @@ Every `WATCHDOG_SECONDS` the watchdog:
 | POST | `/api/users` | owner | `{action: add\|reset\|role\|totp_off\|remove, user, role}` |
 | POST | `/api/kill` | yes | `{container}`, force-kill one runner |
 | GET | `/api/settings` | owner | runner settings: value, default and whether it is overridden |
-| POST | `/api/settings` | owner | `{max_runners, runner_memory, runner_cpus}`; `null` resets one to its default |
+| POST | `/api/settings` | owner | `{max_runners, runner_memory, runner_cpus, paused}`; `null` resets one to its default |
 
 Every request first passes a **Host allow-list** check (localhost and
 `DASHBOARD_ALLOWED_HOSTS`). Every POST also passes an **Origin** check. Signed-in
@@ -266,6 +279,11 @@ to `secrets/dashboard/settings.json` (`DASHBOARD_SETTINGS_FILE`) under
   `mem_limit` and `nano_cpus`.
 - **Running runners are untouched:** a change affects only runners started
   after it, and lowering the max never stops a running job (R-SET-4).
+- **Pause:** `paused` (default `false`) stops `handle_repo` from starting
+  runners; queued local jobs show phase `paused`. While paused, `reap` removes
+  runners that have been up `PAUSED_IDLE_SECONDS` (60s) without taking a job, so
+  nothing new starts. Busy runners are never stopped. "Reset all to defaults"
+  leaves the pause alone, and `/api/status` reports it as `paused`.
 - **Validation:** all changes are checked before anything is saved. A value
   that is invalid or unreadable in the file is ignored, and the default is used
   (R-SET-5).
@@ -291,6 +309,10 @@ cookie.
 | Security events | memory, the last 50 | Also written to the dispatcher log. |
 | Download caches of repo *r*, runner slot *n* | Docker volumes `<CACHE_VOLUME_PREFIX>-<owner>_<repo>-<part>-<n>` on `~/.gradle`, `~/_work/_tool`, `~/.cache`, `~/.npm`, `~/.m2`, `/opt/android-sdk` | Persist between jobs. A runner takes the lowest slot no other container of its repo holds (label `gh-dispatcher.cache-slot`), so two live runners never share one, and repos never share caches. |
 
+| Shared download cache | Docker volume `<RUNNER_NAME_PREFIX>-proxy-cache` (Squid `ufs` store) | All repos. Up to `PROXY_CACHE_MB`; the least useful files go first when full. |
+| Proxy CA | `<prefix>-proxy-ca` (key and certificate), `<prefix>-proxy-cert` (certificate only, mounted read-only into runners) | Created on the proxy's first start; valid 10 years. Delete both volumes to make a new one. |
+| Docker Hub images | Docker volume `<prefix>-registry-cache` | Kept for `REGISTRY_MIRROR_TTL` after they were fetched. |
+
 Runner containers keep no other state; each is removed after its job.
 
 ## 6. Security model
@@ -309,13 +331,25 @@ Runner containers keep no other state; each is removed after its job.
 root-equivalent on the Docker Desktop VM. Only trusted private code should run;
 the private-only rule exists to keep it that way.
 
+**Caching proxy:** runners trust the proxy's CA, so whoever holds its key
+(`ldr-proxy-ca` volume) can read and change the runners' HTTPS traffic other
+than GitHub's own. Anyone with the Docker socket, including every job, could
+already read that volume; the key never goes into a runner. The proxy's cache
+is shared by all repos: it holds only what upstream servers sent, keyed by URL,
+so a job can't place its own content under another URL. A private response
+(e.g. a package fetched with credentials) can be served to another repo's job
+that asks for the same URL; this was accepted for a single-owner machine.
+
 ## 7. Configuration
 
 All settings come from environment variables (see `.env.example`):
 
 - **Runners:** `RUNNER_LABELS`, `REQUIRED_LABEL`, `MAX_RUNNERS`, `RUNNER_IMAGE`,
   `RUNNER_NAME_PREFIX`, `RUNNER_MEMORY`, `RUNNER_CPUS`, `IDLE_TIMEOUT_SECONDS`,
-  `CACHE_VOLUMES`, `CACHE_VOLUME_PREFIX`.
+  `CACHE_VOLUMES`, `CACHE_VOLUME_PREFIX`, `CACHE_PROXY`.
+- **Caching proxy and mirror (compose services):** `PROXY_CACHE_MB`,
+  `PROXY_MEMORY_CACHE_MB`, `PROXY_NO_BUMP`, `REGISTRY_MIRROR_PORT`,
+  `REGISTRY_MIRROR_TTL`.
   `MAX_RUNNERS`, `RUNNER_MEMORY` and `RUNNER_CPUS` are defaults that owners can
   override at runtime (section 4.5).
 - **Polling:** `POLL_SECONDS`, `IDLE_POLL_SECONDS`, `HOT_HOLD_SECONDS`,
@@ -355,6 +389,8 @@ every push to `main` and every pull request.
 | Polling, not webhooks | No inbound port or tunnel to the PC | Up to `IDLE_POLL_SECONDS` delay for quiet repos |
 | JIT, per-repo, ephemeral runners | One job per clean container; no long-lived registration; the token never reaches the job | A container start per job |
 | Cache volumes per repo and runner slot | Jobs skip re-downloading tools and dependencies; repos can't poison each other's caches; Gradle locks and the tool cache can't be shared between containers | Disk grows with repos × concurrent jobs per repo |
+| One shared caching proxy (Squid, TLS bump) in front of all runners | A file is fetched upstream once for all repos and slots; concurrent requests share one fetch; fewer failed downloads and no throttling | Runners must trust the proxy's CA; tools that ignore proxy variables (Maven itself, containers jobs start) bypass it; one Squid process serves hits at about 10 MB/s on this machine |
+| Docker Hub pull-through mirror | Image pulls by the host's Docker, which the proxy can't see, are cached too | Needs `registry-mirrors` in Docker's engine settings; Docker Hub images only |
 | Host Docker socket | Jobs can build and run images with no nested Docker | Root-equivalent on the VM; limited to private repos |
 | Single Python file, stdlib HTTP server | Small, easy to audit, few dependencies | Not built for many dashboard users or high load |
 | Stateless JWT sign-in | No session store; survives restarts | Signing out doesn't revoke a copied token before it expires |

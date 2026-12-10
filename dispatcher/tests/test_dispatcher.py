@@ -289,6 +289,41 @@ class Spawn(unittest.TestCase):
         self.assertEqual(list(kwargs["volumes"]), [D.DOCKER_SOCK])
         self.assertNotIn(D.L_CACHE_SLOT, kwargs["labels"])
 
+    def _proxy(self, status="running", ip="172.17.0.9"):
+        c = mock.Mock(status=status)
+        c.attrs = {"NetworkSettings": {"Networks": {"bridge": {"IPAddress": ip}}}}
+        return c
+
+    def test_runner_uses_running_caching_proxy(self):
+        d = bare_dispatcher(repos={"o": ["o/r"]})
+        d.sock_gid = 0
+        d.dk.containers.get.return_value = self._proxy()
+        gh = FakeGH()
+        gh.repo_fresh = mock.Mock(return_value=(200, {"private": True, "visibility": "private"}))
+        gh.post = mock.Mock(return_value={"runner": {"id": 42}, "encoded_jit_config": "JIT"})
+        self.assertTrue(d.spawn(gh, "o/r"))
+        kwargs = d.dk.containers.run.call_args.kwargs
+        d.dk.containers.get.assert_called_with(D.CACHE_PROXY_CONTAINER)
+        self.assertEqual(kwargs["environment"],
+                         {"JIT_CONFIG": "JIT", "LDR_PROXY": "http://172.17.0.9:3128"})
+        self.assertEqual(kwargs["volumes"][D.CACHE_PROXY_CERT_VOLUME],
+                         {"bind": "/etc/ldr-proxy", "mode": "ro"})
+
+    def test_runner_starts_without_proxy_that_is_missing_or_stopped(self):
+        for get in (mock.Mock(side_effect=RuntimeError("no such container")),
+                    mock.Mock(return_value=self._proxy(status="exited")),
+                    mock.Mock(return_value=self._proxy(ip=""))):
+            d = bare_dispatcher(repos={"o": ["o/r"]})
+            d.dk.containers.get = get
+            self.assertIsNone(D.cache_proxy_url(d.dk))
+
+    def test_caching_proxy_can_be_turned_off(self):
+        with mock.patch.object(D, "CACHE_PROXY", False), \
+             mock.patch.object(D, "cache_proxy_url", side_effect=AssertionError("looked up")):
+            kwargs = self._spawn_with([])
+        self.assertNotIn("LDR_PROXY", kwargs["environment"])
+        self.assertNotIn(D.CACHE_PROXY_CERT_VOLUME, kwargs["volumes"])
+
     def test_registration_removed_if_container_fails(self):
         d = bare_dispatcher()
         d.sock_gid = 0
@@ -847,6 +882,48 @@ class RuntimeSettings(unittest.TestCase):
         self.assertTrue(all(j["phase"] == "waiting for free slot" for j in queued))
 
 
+    def test_pause_stops_new_runners_and_survives_reset(self):
+        self.assertFalse(D.paused())
+        code, out = D.update_settings("alice", {"paused": True})
+        self.assertEqual(code, 200, out)
+        self.assertTrue(out["paused"])
+        self.assertIn("paused new jobs", D.EVENTS[0]["message"])
+        d, gh, queued = HandleRepo._setup(HandleRepo(), n_queued=2)
+        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 0)
+        d.spawn.assert_not_called()
+        self.assertTrue(all(j["phase"] == "paused" for j in queued))
+        # "Reset all to defaults" only resets the limits
+        D.update_settings("alice", {"max_runners": None, "runner_memory": None, "runner_cpus": None})
+        self.assertTrue(D.paused())
+        self.assertEqual(D.update_settings("alice", {"paused": False})[0], 200)
+        d, gh, _ = HandleRepo._setup(HandleRepo(), n_queued=2)
+        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 2)
+
+    def test_pause_must_be_a_boolean(self):
+        for bad in ["true", 1, 0, "yes"]:
+            self.assertEqual(D.update_settings("alice", {"paused": bad})[0], 400, bad)
+        self.assertFalse(D.paused())
+
+    def _reap_one(self, age, busy):
+        d = bare_dispatcher()
+        gh = FakeGH()
+        gh._req = mock.Mock(return_value=mock.Mock(status_code=200, ok=True, json=lambda: {"busy": busy}))
+        d.ghs = {"o": gh}
+        c = mock.Mock(status="running", labels={D.L_REPO: "o/r", D.L_RUNNER_ID: "42", D.L_OWNER: "o",
+                                                D.L_CREATED: str(time.time() - age)})
+        d.dk.containers.list.return_value = [c]
+        with mock.patch.object(D, "kill_container") as kill:
+            d.reap()
+        return kill.called, gh.deleted
+
+    def test_paused_reap_removes_runners_that_have_not_taken_a_job(self):
+        self.assertEqual(self._reap_one(age=120, busy=False), (False, []))   # not paused: 15 min timeout
+        D.update_settings("alice", {"paused": True})
+        self.assertEqual(self._reap_one(age=120, busy=False), (True, [("o/r", "42")]))
+        self.assertEqual(self._reap_one(age=120, busy=True), (False, []))    # running jobs finish
+        self.assertEqual(self._reap_one(age=10, busy=False), (False, []))    # just started: grace period
+
+
 class Dashboard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1105,6 +1182,12 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(json.loads(self.get("/api/settings")[1])["settings"]["runner_cpus"]["value"], "2")
         self.assertEqual(self.call(self.cookie, "/api/settings",
                                    {"max_runners": None, "runner_cpus": None})[0], 200)
+        self.assertEqual(self.call(bob, "/api/settings", {"paused": True})[0], 403)
+        code, out, _ = self.call(self.cookie, "/api/settings", {"paused": True})
+        self.assertEqual(code, 200, out)
+        self.assertTrue(json.loads(self.get("/api/status", cookie=bob)[1])["paused"])
+        self.assertEqual(self.call(self.cookie, "/api/settings", {"paused": False})[0], 200)
+        self.assertFalse(json.loads(self.get("/api/status")[1])["paused"])
 
     def test_foreign_host_rejected(self):
         self.assertEqual(self.get("/api/status", host="evil.example")[0], 403)
