@@ -43,7 +43,7 @@ flowchart LR
   Web -- force kill --> Sock
   Sock --- R1 & R2
   R1 & R2 -- long poll --> Actions
-  R1 & R2 -- downloads --> Proxy
+  R1 & R2 -- all traffic<br/>(default gateway) --> Proxy
   Proxy -- cache misses --> Internet[(Maven, Gradle, npm,<br/>GitHub releases, ...)]
   Sock -. image pulls .-> Mirror
   Mirror -- cache misses --> Hub[(Docker Hub)]
@@ -63,7 +63,7 @@ The dashboard port is published on `127.0.0.1` only (R-SEC-8).
 | `dispatcher/web/login.html` | The sign-in page; the server fills in its message. |
 | `dispatcher/tests/test_dispatcher.py` | Unit tests; GitHub and Docker are faked. |
 | `runner/Dockerfile`, `runner/entrypoint.sh` | The runner image: `actions-runner` plus docker compose, JDK 21 and the Android SDK in `/opt/android-sdk`; the entrypoint starts `run.sh --jitconfig`. |
-| `proxy/` | The caching proxy image: Squid with OpenSSL, its config, an entrypoint that creates its CA, and the store-ID helper for GitHub release assets. |
+| `proxy/` | The caching proxy image: Squid with OpenSSL, its config, an entrypoint that creates its CA and sets up the gateway rules, and the store-ID helper for GitHub release assets. |
 | `docker-compose.yml` | The dispatcher, the caching proxy, the Docker Hub mirror (`registry:3`), and the build-only runner image. |
 | `secrets/tokens/<owner>.txt` | Fine-grained GitHub tokens, one per owner (git-ignored). |
 | `secrets/dashboard/` | `users.txt` and `jwt.key` (git-ignored, created at runtime). |
@@ -142,6 +142,13 @@ sequenceDiagram
   trusts the CA, sets the proxy variables and `JAVA_TOOL_OPTIONS`, and unsets
   `LDR_PROXY`. If the proxy isn't running, or setting it up fails, the job runs
   without it.
+- **Gateway:** if the proxy reports its gateway rules are in place
+  (`/run/ldr-gateway` exists in it), the runner also gets `LDR_GATEWAY=<proxy IP>`.
+  After starting it, the dispatcher runs a short-lived helper (the proxy's image,
+  `NET_ADMIN`, in the runner's network) that makes the proxy the default route.
+  The entrypoint waits up to 30 s for that route. The proxy redirects TCP 80/443
+  into Squid's intercept ports (3129/3130) and forwards the rest. If setting the
+  route fails, the runner keeps Docker's normal route.
 - **Reap** (each cycle): it removes exited, dead and stuck "created" containers
   and deletes their registrations. It removes runners still idle after
   `IDLE_TIMEOUT_SECONDS`, and processes `pending_deletes` (R-RUN-7).
@@ -339,6 +346,8 @@ is shared by all repos: it holds only what upstream servers sent, keyed by URL,
 so a job can't place its own content under another URL. A private response
 (e.g. a package fetched with credentials) can be served to another repo's job
 that asks for the same URL; this was accepted for a single-owner machine.
+The proxy has `NET_ADMIN`, which covers only its own network namespace. Runners
+don't get it.
 
 ## 7. Configuration
 
@@ -346,9 +355,10 @@ All settings come from environment variables (see `.env.example`):
 
 - **Runners:** `RUNNER_LABELS`, `REQUIRED_LABEL`, `MAX_RUNNERS`, `RUNNER_IMAGE`,
   `RUNNER_NAME_PREFIX`, `RUNNER_MEMORY`, `RUNNER_CPUS`, `IDLE_TIMEOUT_SECONDS`,
-  `CACHE_VOLUMES`, `CACHE_VOLUME_PREFIX`, `CACHE_PROXY`.
+  `CACHE_VOLUMES`, `CACHE_VOLUME_PREFIX`, `CACHE_PROXY`,
+  `CACHE_PROXY_GATEWAY`.
 - **Caching proxy and mirror (compose services):** `PROXY_CACHE_MB`,
-  `PROXY_MEMORY_CACHE_MB`, `PROXY_NO_BUMP`, `REGISTRY_MIRROR_PORT`,
+  `PROXY_MEMORY_CACHE_MB`, `PROXY_NO_BUMP`, `PROXY_GATEWAY`, `REGISTRY_MIRROR_PORT`,
   `REGISTRY_MIRROR_TTL`.
   `MAX_RUNNERS`, `RUNNER_MEMORY` and `RUNNER_CPUS` are defaults that owners can
   override at runtime (section 4.5).
@@ -389,7 +399,8 @@ every push to `main` and every pull request.
 | Polling, not webhooks | No inbound port or tunnel to the PC | Up to `IDLE_POLL_SECONDS` delay for quiet repos |
 | JIT, per-repo, ephemeral runners | One job per clean container; no long-lived registration; the token never reaches the job | A container start per job |
 | Cache volumes per repo and runner slot | Jobs skip re-downloading tools and dependencies; repos can't poison each other's caches; Gradle locks and the tool cache can't be shared between containers | Disk grows with repos × concurrent jobs per repo |
-| One shared caching proxy (Squid, TLS bump) in front of all runners | A file is fetched upstream once for all repos and slots; concurrent requests share one fetch; fewer failed downloads and no throttling | Runners must trust the proxy's CA; tools that ignore proxy variables (Maven itself, containers jobs start) bypass it; one Squid process serves hits at about 10 MB/s on this machine |
+| One shared caching proxy (Squid, TLS bump) in front of all runners | A file is fetched upstream once for all repos and slots; concurrent requests share one fetch; fewer failed downloads and no throttling | Runners must trust the proxy's CA; containers jobs start bypass it; one Squid process serves hits at about 10 MB/s on this machine |
+| The proxy is also the runners' default gateway | Tools that ignore proxy variables (Maven) are cached without per-tool setup | Running jobs lose their network if the proxy stops; the proxy needs `NET_ADMIN`; responses aren't cached when a CDN gives the runner and Squid different addresses |
 | Docker Hub pull-through mirror | Image pulls by the host's Docker, which the proxy can't see, are cached too | Needs `registry-mirrors` in Docker's engine settings; Docker Hub images only |
 | Host Docker socket | Jobs can build and run images with no nested Docker | Root-equivalent on the VM; limited to private repos |
 | Single Python file, stdlib HTTP server | Small, easy to audit, few dependencies | Not built for many dashboard users or high load |

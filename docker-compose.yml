@@ -30,6 +30,9 @@ services:
   # Caching HTTP/HTTPS proxy for the runners. Runners send their downloads
   # through it (the dispatcher finds it by container name on the default bridge
   # network), so a file is fetched upstream once and then served from here.
+  # It is also the runners' network gateway, so web traffic from tools that
+  # ignore the proxy variables reaches it too: that needs NET_ADMIN (firewall
+  # rules in its own network namespace only) and IP forwarding.
   # Not published on any host port.
   proxy:
     build: ./proxy
@@ -37,10 +40,14 @@ services:
     container_name: ${RUNNER_NAME_PREFIX:-ldr}-proxy
     network_mode: bridge
     restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: 1
     environment:
       PROXY_CACHE_MB: ${PROXY_CACHE_MB:-50000}
       PROXY_MEMORY_CACHE_MB: ${PROXY_MEMORY_CACHE_MB:-256}
       PROXY_NO_BUMP: ${PROXY_NO_BUMP:-}
+      PROXY_GATEWAY: ${PROXY_GATEWAY:-true}
     volumes:
       - proxy-cache:/var/spool/squid
       - proxy-ca:/var/lib/ldr-proxy/ca          # CA private key: never leaves this container

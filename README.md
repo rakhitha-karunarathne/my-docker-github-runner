@@ -379,15 +379,31 @@ certificate (volume `ldr-proxy-cert`, read-only) from the dispatcher, and
   once per JVM because of this.
 - sets the proxy for `apt`, which runs under `sudo`.
 
+**Tools that ignore the proxy settings** (Maven, for one) are covered too: the
+proxy is also the runners' default gateway. Right after a runner starts, the
+dispatcher points its default route at the proxy, using a short-lived helper
+container, and the runner waits for that before taking the job. In the proxy:
+
+- TCP ports 80 and 443 are redirected into Squid, with the same caching rules.
+  There Squid ignores the client's own `Cache-Control`, because Maven asks for
+  `no-store` on every request;
+- everything else (DNS, ssh, databases, ...) is forwarded unchanged, except
+  HTTP/3 (UDP 443), which is refused so that clients fall back to TCP;
+- connections to the gateway address itself are passed on to the Docker host, so
+  jobs that look for published ports there still find them.
+
+Turn this off with `PROXY_GATEWAY=false` or `CACHE_PROXY_GATEWAY=false` in `.env`.
+
 If the proxy isn't running, runners start without it and jobs download
-directly. The cache is the `ldr-proxy-cache` volume (`PROXY_CACHE_MB`, default
+directly. A runner that already started depends on it, though: stopping or
+recreating the proxy breaks the network of running jobs, so wait for them to
+finish first. The cache is the `ldr-proxy-cache` volume (`PROXY_CACHE_MB`, default
 50 GB; the least useful files are dropped when full).
 
-Not covered: tools that ignore the proxy variables. Maven itself needs a
-`<proxy>` in `settings.xml`, although the Maven wrapper's download is covered.
-Containers a job starts with `docker` don't get the variables either; their
-image pulls go through the registry mirror below. A host that refuses the
-proxy's certificates (e.g. one that wants a client certificate) can be added to
+Not covered: containers a job starts with `docker`. They have their own network
+and connect directly; their image pulls go through the registry mirror below. A
+tool with its own built-in CA list rejects the proxy's certificates. Such a
+tool's host, or one that wants a client certificate, can be added to
 `PROXY_NO_BUMP` in `.env`. Watch what's served from cache with
 `docker logs -f ldr-proxy` (`TCP_HIT`/`TCP_MEM_HIT` = from cache,
 `TCP_MISS` = downloaded).

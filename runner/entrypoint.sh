@@ -46,12 +46,34 @@ use_proxy() {
   echo "caching proxy: $LDR_PROXY"
 }
 
+# LDR_GATEWAY: the proxy's address, when it is also this container's gateway. The
+# dispatcher sets the route right after this container starts (this container
+# can't change it); wait for it, so web traffic from tools that ignore the proxy
+# variables (Maven, ...) goes through the cache from the job's first step.
+wait_gateway() {
+  local a b c d want i
+  IFS=. read -r a b c d <<< "$LDR_GATEWAY"
+  want="$(printf '%02X%02X%02X%02X' "$d" "$c" "$b" "$a")"   # as /proc/net/route writes it
+  for i in $(seq 30); do
+    awk -v gw="$want" '$2 == "00000000" && $3 == gw { found = 1 } END { exit !found }' /proc/net/route && return 0
+    sleep 1
+  done
+  return 1
+}
+
 if [ -n "${LDR_PROXY:-}" ]; then
   if ! use_proxy; then
     echo "caching proxy: could not set up, running this job without it" >&2
   fi
 fi
-unset LDR_PROXY
+if [ -n "${LDR_GATEWAY:-}" ]; then
+  if wait_gateway; then
+    echo "caching proxy: gateway $LDR_GATEWAY"
+  else
+    echo "caching proxy: not routed through $LDR_GATEWAY; tools that ignore the proxy variables connect directly" >&2
+  fi
+fi
+unset LDR_PROXY LDR_GATEWAY
 
 cfg="$JIT_CONFIG"
 unset JIT_CONFIG   # don't leak it into job steps
