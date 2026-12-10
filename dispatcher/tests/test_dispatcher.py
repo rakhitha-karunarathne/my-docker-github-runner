@@ -250,6 +250,45 @@ class Spawn(unittest.TestCase):
         self.assertEqual(kwargs["labels"][D.L_RUNNER_ID], "42")
         self.assertEqual(kwargs["labels"][D.L_REPO], "o/r")
 
+    def _spawn_with(self, containers):
+        d = bare_dispatcher(repos={"o": ["o/r"]})
+        d.sock_gid = 0
+        d.dk.containers.list.return_value = containers
+        gh = FakeGH()
+        gh.repo_fresh = mock.Mock(return_value=(200, {"private": True, "visibility": "private"}))
+        gh.post = mock.Mock(return_value={"runner": {"id": 42}, "encoded_jit_config": "JIT"})
+        self.assertTrue(d.spawn(gh, "o/r"))
+        return d.dk.containers.run.call_args.kwargs
+
+    def test_mounts_cache_volumes_of_lowest_free_slot_of_the_repo(self):
+        held = [mock.Mock(labels={D.L_REPO: "o/r", D.L_CACHE_SLOT: "0"}),
+                mock.Mock(labels={D.L_REPO: "o/r", D.L_CACHE_SLOT: "2"}),
+                mock.Mock(labels={D.L_REPO: "o/other", D.L_CACHE_SLOT: "1"}),
+                mock.Mock(labels={D.L_REPO: "o/r"})]
+        kwargs = self._spawn_with(held)
+        self.assertEqual(kwargs["labels"][D.L_CACHE_SLOT], "1")
+        self.assertEqual(kwargs["volumes"][f"{D.CACHE_VOLUME_PREFIX}-o_r-gradle-1"],
+                         {"bind": "/home/runner/.gradle", "mode": "rw"})
+        self.assertEqual(kwargs["volumes"][f"{D.CACHE_VOLUME_PREFIX}-o_r-tools-1"],
+                         {"bind": "/home/runner/_work/_tool", "mode": "rw"})
+        self.assertEqual(len(kwargs["volumes"]), 1 + len(D.CACHE_MOUNTS))
+        self.assertIn(D.DOCKER_SOCK, kwargs["volumes"])
+
+    def test_other_repos_slots_do_not_count(self):
+        kwargs = self._spawn_with([mock.Mock(labels={D.L_REPO: "o/other", D.L_CACHE_SLOT: "0"})])
+        self.assertEqual(kwargs["labels"][D.L_CACHE_SLOT], "0")
+
+    def test_cache_volume_names_are_per_repo_and_valid(self):
+        self.assertEqual(D.cache_volume("My-Org/Repo.Name_x", "npm", 3),
+                         f"{D.CACHE_VOLUME_PREFIX}-my-org_repo.name_x-npm-3".lower())
+        self.assertNotEqual(D.cache_volume("a/b_c", "m2", 0), D.cache_volume("a-b/c", "m2", 0))
+
+    def test_cache_volumes_can_be_turned_off(self):
+        with mock.patch.object(D, "CACHE_VOLUMES", False):
+            kwargs = self._spawn_with([])
+        self.assertEqual(list(kwargs["volumes"]), [D.DOCKER_SOCK])
+        self.assertNotIn(D.L_CACHE_SLOT, kwargs["labels"])
+
     def test_registration_removed_if_container_fails(self):
         d = bare_dispatcher()
         d.sock_gid = 0
