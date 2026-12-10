@@ -10,8 +10,8 @@ Two kinds of containers run on the host's Docker Desktop:
 
 - **dispatcher:** always on. A single Python process that polls GitHub, starts
   runners, guards the private-only rule and serves the dashboard.
-- **gh-runner:** one per job, short-lived. GitHub's official runner image,
-  registered just in time to one private repo. It runs one job and exits.
+- **gh-runner:** one per job, short-lived. GitHub's official runner image
+  plus docker compose, a JDK and the Android SDK, registered just in time to one private repo. It runs one job and exits.
 
 ```mermaid
 flowchart LR
@@ -56,7 +56,7 @@ The dashboard port is published on `127.0.0.1` only (R-SEC-8).
 | `dispatcher/web/index.html` | The dashboard: one static page with inline CSS and JS that polls `/api/status`. |
 | `dispatcher/web/login.html` | The sign-in page; the server fills in its message. |
 | `dispatcher/tests/test_dispatcher.py` | Unit tests; GitHub and Docker are faked. |
-| `runner/Dockerfile`, `runner/entrypoint.sh` | The runner image: `actions-runner` plus docker compose; the entrypoint starts `run.sh --jitconfig`. |
+| `runner/Dockerfile`, `runner/entrypoint.sh` | The runner image: `actions-runner` plus docker compose, JDK 21 and the Android SDK in `/opt/android-sdk`; the entrypoint starts `run.sh --jitconfig`. |
 | `docker-compose.yml` | The dispatcher service and the build-only runner image. |
 | `secrets/tokens/<owner>.txt` | Fine-grained GitHub tokens, one per owner (git-ignored). |
 | `secrets/dashboard/` | `users.txt` and `jwt.key` (git-ignored, created at runtime). |
@@ -289,8 +289,9 @@ cookie.
 | Runner setting overrides | `secrets/dashboard/settings.json` | Only the settings changed in the dashboard; the rest use `.env`. |
 | Repo list, job state, ETag cache, recent jobs | dispatcher memory | Rebuilt after a restart. |
 | Security events | memory, the last 50 | Also written to the dispatcher log. |
+| Download caches of repo *r*, runner slot *n* | Docker volumes `<CACHE_VOLUME_PREFIX>-<owner>_<repo>-<part>-<n>` on `~/.gradle`, `~/_work/_tool`, `~/.cache`, `~/.npm`, `~/.m2`, `/opt/android-sdk` | Persist between jobs. A runner takes the lowest slot no other container of its repo holds (label `gh-dispatcher.cache-slot`), so two live runners never share one, and repos never share caches. |
 
-Runner containers keep no state; each is removed after its job.
+Runner containers keep no other state; each is removed after its job.
 
 ## 6. Security model
 
@@ -313,7 +314,8 @@ the private-only rule exists to keep it that way.
 All settings come from environment variables (see `.env.example`):
 
 - **Runners:** `RUNNER_LABELS`, `REQUIRED_LABEL`, `MAX_RUNNERS`, `RUNNER_IMAGE`,
-  `RUNNER_NAME_PREFIX`, `RUNNER_MEMORY`, `RUNNER_CPUS`, `IDLE_TIMEOUT_SECONDS`.
+  `RUNNER_NAME_PREFIX`, `RUNNER_MEMORY`, `RUNNER_CPUS`, `IDLE_TIMEOUT_SECONDS`,
+  `CACHE_VOLUMES`, `CACHE_VOLUME_PREFIX`.
   `MAX_RUNNERS`, `RUNNER_MEMORY` and `RUNNER_CPUS` are defaults that owners can
   override at runtime (section 4.5).
 - **Polling:** `POLL_SECONDS`, `IDLE_POLL_SECONDS`, `HOT_HOLD_SECONDS`,
@@ -352,6 +354,7 @@ every push to `main` and every pull request.
 |---|---|---|
 | Polling, not webhooks | No inbound port or tunnel to the PC | Up to `IDLE_POLL_SECONDS` delay for quiet repos |
 | JIT, per-repo, ephemeral runners | One job per clean container; no long-lived registration; the token never reaches the job | A container start per job |
+| Cache volumes per repo and runner slot | Jobs skip re-downloading tools and dependencies; repos can't poison each other's caches; Gradle locks and the tool cache can't be shared between containers | Disk grows with repos × concurrent jobs per repo |
 | Host Docker socket | Jobs can build and run images with no nested Docker | Root-equivalent on the VM; limited to private repos |
 | Single Python file, stdlib HTTP server | Small, easy to audit, few dependencies | Not built for many dashboard users or high load |
 | Stateless JWT sign-in | No session store; survives restarts | Signing out doesn't revoke a copied token before it expires |

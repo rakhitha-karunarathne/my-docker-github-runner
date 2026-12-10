@@ -24,11 +24,17 @@ GitHub-hosted runners. Keep the change minimal, reversible, and reviewable.
   A job is picked up only if its `runs-on` labels include `local-docker`
   **and** use only those four labels.
 - Each job gets a fresh, ephemeral container (one job, then destroyed), so
-  there's no state between jobs or runs.
+  there's no state between jobs or runs, **except downloads**: `~/.gradle`,
+  the tool cache (`~/_work/_tool`, used by `actions/setup-*`), `~/.cache`,
+  `~/.npm`, `~/.m2` and `/opt/android-sdk` are persistent Docker volumes, kept
+  per repo and per concurrent runner slot. JDKs, Gradle and dependencies are
+  usually already there.
 - OS: **Ubuntu 24.04, x64**. User `runner` with passwordless `sudo`.
 - Preinstalled: `git`, `curl`, `jq`, `unzip`, `python3`, `docker` CLI with
-  **buildx** and **compose** (talking to the host Docker engine).
-- **Not** preinstalled, unlike `ubuntu-latest`: node/npm, java, dotnet, go,
+  **buildx** and **compose** (talking to the host Docker engine), OpenJDK 21,
+  and the **Android SDK** (`ANDROID_HOME=/opt/android-sdk`, licenses accepted,
+  platform-tools, `platforms;android-37.0`, `build-tools;37.0.0`).
+- **Not** preinstalled, unlike `ubuntu-latest`: node/npm, other JDK versions, dotnet, go,
   gcc/make/build-essential, wget, zip, browsers, cloud CLIs (aws/az/gcloud),
   kubectl, helm, etc.
 - Docker is the **host's** Docker engine via the mounted socket:
@@ -123,16 +129,21 @@ Add these setup steps **unconditionally**, not only for the local runner. They'r
 ### 3b. Mobile / Android repos
 - **Runs locally:** Gradle builds (`assemble*`, `bundle*`), unit tests
   (`test*`), lint, detekt/ktlint, signing, and uploads (Play / Firebase App Distribution).
-  Unlike `ubuntu-latest`, the local image has **no JDK and no Android SDK**,
-  so add, unconditionally:
+  The local image, like `ubuntu-latest`, has the **Android SDK** preinstalled
+  (`ANDROID_HOME` is set, licenses accepted), so `android-actions/setup-android`
+  is not needed. Gradle downloads any other platform or build-tools it needs.
+  Still pin the JDK and set up Gradle, unconditionally:
   ```yaml
   - uses: actions/setup-java@v4
-    with: { distribution: temurin, java-version: '17' }   # match the project's AGP/Gradle requirement
-  - uses: android-actions/setup-android@v3                # installs SDK cmdline-tools + accepts licenses
-  - uses: gradle/actions/setup-gradle@v4                  # Gradle + dependency caching
+    with: { distribution: temurin, java-version: '17' }   # match the project's AGP/Gradle requirement; no `cache: gradle`
+  - uses: gradle/actions/setup-gradle@v4
+    with:
+      # The local runner keeps ~/.gradle on a persistent volume; restoring
+      # GitHub's cache there only re-downloads it (minutes over a home line).
+      cache-disabled: ${{ runner.environment == 'self-hosted' }}
   ```
-  If the project needs specific SDK packages (NDK, CMake, build-tools), install
-  them with `sdkmanager "ndk;<ver>" "cmake;<ver>"` in a step.
+  If the project needs NDK or CMake, install them with
+  `sdkmanager "ndk;<ver>" "cmake;<ver>"` in a step.
 - **Must stay on GitHub-hosted:** anything that boots an **Android emulator**
   (`reactivecircus/android-emulator-runner`, `connectedAndroidTest`,
   instrumented or UI tests on an emulator). The local Docker host has **no KVM**,
@@ -153,8 +164,17 @@ Add these setup steps **unconditionally**, not only for the local runner. They'r
   into the repo, and never print it.
 
 ### 4. Other gotchas to check and fix
-- **Caching:** `actions/cache` and setup-* caching work (they use GitHub's cache
-  service), so keep them.
+- **Caching:** on the local runner the download folders above are already
+  persistent, and restoring them from GitHub's cache service downloads them
+  again on every job (minutes over a home connection). So, on the local runner:
+  - `gradle/actions/setup-gradle`: `cache-disabled: ${{ runner.environment == 'self-hosted' }}`.
+  - `actions/setup-java`: no `cache:` input (setup-gradle covers Gradle).
+  - `actions/setup-node` / `setup-python` / `setup-go` `cache:` inputs and
+    `actions/cache` steps for `~/.gradle`, `~/.npm`, `~/.cache/*`, `~/.m2`:
+    gate them with `if: runner.environment != 'self-hosted'`, or for a
+    `cache:` input use an expression that is empty on self-hosted.
+  - Keep `actions/cache` for project folders (e.g. `node_modules`, build
+    outputs) only if they are small; they too restore at home-connection speed.
 - **Docker layer cache:** `cache-from: type=gha` / `cache-to: type=gha,mode=max`
   in `docker/build-push-action` works; local layer cache also persists on the host.
 - **Disk-cleanup steps** written for GitHub runners (e.g. deleting
@@ -189,10 +209,15 @@ present). Use this text exactly:
   needs macOS / Windows / ARM / GPU / an Android emulator (no KVM locally).
   Then mark the line with a trailing comment
   `# runner: github-hosted (<reason>)` so the policy check allows it.
-- Android builds and unit tests DO run locally: add `actions/setup-java`,
-  `android-actions/setup-android` and `gradle/actions/setup-gradle`.
+- Android builds and unit tests DO run locally: the Android SDK is preinstalled
+  (`ANDROID_HOME`); add `actions/setup-java` and `gradle/actions/setup-gradle`
+  with `cache-disabled: ${{ runner.environment == 'self-hosted' }}` (the local
+  runner keeps `~/.gradle`, the tool cache, `~/.cache`, `~/.npm`, `~/.m2` and
+  the Android SDK on persistent per-repo volumes; don't restore those from
+  GitHub's cache there).
 - Local runner facts: ephemeral Ubuntu 24.04 x64 container; preinstalled only
-  git, curl, jq, unzip, python3, docker + buildx + compose; passwordless sudo.
+  git, curl, jq, unzip, python3, docker + buildx + compose, OpenJDK 21 and the
+  Android SDK; passwordless sudo.
   Add `actions/setup-*` or `apt-get` steps for anything else (unconditionally).
 - Docker is the host engine: no job-level `services:` or `container:`. Start
   containers with `docker run` / `docker compose` steps using random host ports

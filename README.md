@@ -252,8 +252,69 @@ fallback), give an AI coding agent one of the prompts in [prompts/](prompts/):
 `migrate-workspace-ci-to-local-runner.md` for a folder of repos.
 
 The runner image is GitHub's official `actions-runner` with docker, buildx and
-compose. It has far fewer tools preinstalled than `ubuntu-latest`, so use
+compose, plus a JDK 21 and the Android SDK (`ANDROID_HOME=/opt/android-sdk`,
+licenses accepted, `platform-tools`, `platforms;android-37.0`,
+`build-tools;37.0.0`). Gradle installs any other SDK package a project needs.
+To change the preinstalled packages, rebuild with a build arg:
+
+```powershell
+docker compose --profile build-only build --build-arg ANDROID_PACKAGES="platform-tools platforms;android-36 build-tools;36.0.0"
+```
+
+It still has far fewer tools preinstalled than `ubuntu-latest`, so use
 `actions/setup-*` actions or run steps inside Docker images.
+
+### Persistent download caches
+
+Runner containers are thrown away after each job, but what tools download is
+not. The dispatcher mounts Docker volumes on the places tools download to:
+
+| Volume name part | Mounted at | Holds |
+|---|---|---|
+| `gradle` | `~/.gradle` | Gradle dependencies and wrapper distributions |
+| `tools` | `~/_work/_tool` (the runner's tool cache) | JDKs, Node, Python, Go from `actions/setup-*` |
+| `cache` | `~/.cache` | pip, go-build, yarn, uv and others |
+| `npm` | `~/.npm` | npm |
+| `m2` | `~/.m2` | Maven |
+| `android-sdk` | `/opt/android-sdk` | SDK packages Gradle installs (NDK, platforms, ...) |
+
+Volumes are kept **per repo**, so one repo's jobs can't change what another
+repo's jobs run, and **per runner slot**, because Gradle and the tool cache
+can't be shared safely by two jobs at once. A runner takes the lowest slot no
+other live runner of its repo holds; volume names are
+`ldr-<owner>_<repo>-<part>-<slot>`. After a slot's first job, downloads are
+already in place. Disk use grows with repos × concurrent jobs per repo.
+
+Restoring the same things from GitHub's cache would download them again on
+every job (minutes over a home connection), so turn that off on this runner:
+
+```yaml
+- uses: actions/setup-java@v4
+  with:
+    distribution: temurin
+    java-version: '17'
+    # no `cache: gradle` here; setup-gradle handles Gradle
+- uses: gradle/actions/setup-gradle@v4
+  with:
+    cache-disabled: ${{ runner.environment == 'self-hosted' }}
+```
+
+For `setup-node` / `setup-python` `cache:` inputs or `actions/cache` steps on
+these folders, add `if: runner.environment != 'self-hosted'` or drop them.
+
+`android-sdk` starts as a copy of the image's SDK. After rebuilding the image
+with other `ANDROID_PACKAGES`, delete the volumes so they pick it up. To delete
+all cache volumes, or one repo's, while no runner is running:
+
+```powershell
+docker volume ls -q --filter name=ldr- | ForEach-Object { docker volume rm $_ }
+```
+
+```powershell
+docker volume ls -q --filter name=ldr-<owner>_<repo>- | ForEach-Object { docker volume rm $_ }
+```
+
+Set `CACHE_VOLUMES=false` in `.env` to turn this off.
 
 ## Private-only protection
 

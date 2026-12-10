@@ -69,6 +69,23 @@ WATCHDOG_FAIL_CLOSED_SECONDS = _env_int("WATCHDOG_FAIL_CLOSED_SECONDS", 300)
 # Defaults; owners can override these in the dashboard (empty = no limit)
 RUNNER_MEMORY = os.environ.get("RUNNER_MEMORY", "").strip()      # e.g. "4g"
 RUNNER_CPUS = os.environ.get("RUNNER_CPUS", "").strip()          # e.g. "2"
+# Persistent download caches, kept per repo: each runner gets a "slot" (0, 1, 2, ...)
+# that no other live runner of the same repo holds, and the named volumes
+# <prefix>-<owner>_<repo>-<name>-<slot> below are mounted where tools download to.
+# Per repo, so one repo's jobs can't tamper with what another repo's jobs run. One
+# set per slot, because Gradle can't hand file locks between containers and setup-*
+# actions don't lock the tool cache, so concurrent jobs must not share them.
+# Set CACHE_VOLUMES=false to turn off.
+CACHE_VOLUMES = os.environ.get("CACHE_VOLUMES", "true").strip().lower() not in ("0", "false", "no", "off")
+CACHE_VOLUME_PREFIX = os.environ.get("CACHE_VOLUME_PREFIX", NAME_PREFIX).strip()
+CACHE_MOUNTS = {
+    "gradle": "/home/runner/.gradle",           # Gradle dependencies, wrapper distributions
+    "tools": "/home/runner/_work/_tool",        # setup-java/-node/-python/-go downloads
+    "cache": "/home/runner/.cache",             # pip, go-build, yarn, uv, ...
+    "npm": "/home/runner/.npm",
+    "m2": "/home/runner/.m2",                   # Maven
+    "android-sdk": "/opt/android-sdk",          # SDK packages Gradle installs (NDK, ...)
+}
 
 # container labels
 L_APP = "gh-dispatcher"
@@ -76,6 +93,7 @@ L_OWNER = "gh-dispatcher.owner"
 L_REPO = "gh-dispatcher.repo"
 L_RUNNER_ID = "gh-dispatcher.runner-id"
 L_CREATED = "gh-dispatcher.created"
+L_CACHE_SLOT = "gh-dispatcher.cache-slot"
 
 log = logging.getLogger("dispatcher")
 
@@ -265,6 +283,30 @@ def wants_us(job_labels: list[str]) -> bool:
 
 def our_containers(dk: docker.DockerClient, all_: bool = True):
     return dk.containers.list(all=all_, filters={"label": f"{L_APP}={NAME_PREFIX}"})
+
+
+def free_cache_slot(containers, full: str) -> int:
+    """Lowest slot of repo `full` that no container of ours holds. Exited ones count
+    until reaped, so a slot is never handed out while a container may still use it."""
+    used = set()
+    for c in containers:
+        if c.labels.get(L_REPO) != full:
+            continue
+        try:
+            used.add(int(c.labels.get(L_CACHE_SLOT, "")))
+        except (TypeError, ValueError):
+            pass
+    slot = 0
+    while slot in used:
+        slot += 1
+    return slot
+
+
+def cache_volume(full: str, vol: str, slot: int) -> str:
+    """<prefix>-<owner>_<repo>-<vol>-<slot>. Owner names can't contain "_" or ".",
+    so the first "_" always separates owner and repo and names never collide."""
+    owner, repo = full.split("/", 1)
+    return f"{CACHE_VOLUME_PREFIX}-{owner}_{repo}-{vol}-{slot}".lower()
 
 
 def kill_container(c) -> None:
@@ -636,13 +678,20 @@ class Dispatcher:
         })
         rid = resp["runner"]["id"]
         kwargs = runner_limits()
+        labels = {L_APP: NAME_PREFIX, L_OWNER: gh.owner, L_REPO: full,
+                  L_RUNNER_ID: str(rid), L_CREATED: str(time.time())}
+        volumes = {DOCKER_SOCK: {"bind": DOCKER_SOCK, "mode": "rw"}}
+        if CACHE_VOLUMES:
+            slot = free_cache_slot(our_containers(self.dk), full)
+            labels[L_CACHE_SLOT] = str(slot)
+            for vol, path in CACHE_MOUNTS.items():
+                volumes[cache_volume(full, vol, slot)] = {"bind": path, "mode": "rw"}
         try:
             self.dk.containers.run(
                 RUNNER_IMAGE, detach=True, name=name,
                 environment={"JIT_CONFIG": resp["encoded_jit_config"]},
-                labels={L_APP: NAME_PREFIX, L_OWNER: gh.owner, L_REPO: full,
-                        L_RUNNER_ID: str(rid), L_CREATED: str(time.time())},
-                volumes={DOCKER_SOCK: {"bind": DOCKER_SOCK, "mode": "rw"}},
+                labels=labels,
+                volumes=volumes,
                 group_add=[str(self.sock_gid)],
                 **kwargs,
             )
