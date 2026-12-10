@@ -20,3 +20,6 @@ secrets/**
 # --- misc ---
 __pycache__/
 *.pyc
+
+# --- graphify knowledge graph (local, rebuilt with /graphify; see CLAUDE.md) ---
+graphify-out/
