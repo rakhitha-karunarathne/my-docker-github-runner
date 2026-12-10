@@ -42,6 +42,11 @@ docker compose --profile build-only build %* || goto :failed
 echo [deploy] Starting the stack...
 docker compose up -d || goto :failed
 
+rem "up -d" can leave a container on the previous image after a rebuild.
+rem Recreate any built service whose container is not on the image just built.
+call :refresh dispatcher gh-runner-dispatcher:latest || goto :failed
+call :refresh proxy gh-runner-proxy:latest || goto :failed
+
 echo [deploy] Waiting for the dashboard on http://localhost:%PORT% ...
 set /a TRIES=0
 :wait
@@ -66,3 +71,15 @@ exit /b 1
 :failed
 echo [deploy] Failed. See the output above.
 exit /b 1
+
+rem :refresh <service> <image>
+:refresh
+set "CID=" & set "RUNNING=" & set "BUILT="
+for /f %%i in ('docker compose ps -q %1') do set "CID=%%i"
+if not defined CID exit /b 0
+for /f %%i in ('docker inspect --format "{{.Image}}" %CID%') do set "RUNNING=%%i"
+for /f %%i in ('docker image inspect --format "{{.Id}}" %2') do set "BUILT=%%i"
+if "%RUNNING%"=="%BUILT%" exit /b 0
+echo [deploy] %1 is on an older image: recreating it
+docker compose up -d --no-deps --force-recreate %1
+exit /b %errorlevel%
