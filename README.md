@@ -64,6 +64,17 @@ a one-time JIT registration, never the token.
 
 ## 2. Configure and start
 
+On Windows, `deploy.cmd` does all of this section in one go: it creates `.env`
+from `.env.example` if it is missing, builds every image, starts the stack and
+waits for the dashboard to answer. Run it again to deploy a change (pause new
+jobs first, see below).
+
+```powershell
+.\deploy.cmd
+```
+
+Or step by step:
+
 ```powershell
 copy .env.example .env
 ```
@@ -214,6 +225,20 @@ Owners can change these in the dashboard (**settings**) without a restart:
 - Overrides are saved in `secrets/dashboard/settings.json`. Delete that file to
   go back to the `.env` values.
 
+### Pausing new jobs (for deploys)
+
+Before deploying a change, an owner clicks **pause new jobs** in the dashboard
+header. While paused:
+
+- No new runners start, so queued jobs wait on GitHub. Jobs already running
+  finish normally.
+- A runner that is up but hasn't taken a job within a minute is removed.
+- A banner shows how many runners are still running, and says when none are
+  left and it's safe to deploy.
+- The pause is saved in `secrets/dashboard/settings.json`, so it stays on if
+  the dispatcher restarts during the deploy. Click **resume new jobs** when
+  you're done; queued jobs are then picked up.
+
 ## How polling works
 
 Polling only makes outgoing calls, so nothing on your PC is exposed.
@@ -307,7 +332,7 @@ with other `ANDROID_PACKAGES`, delete the volumes so they pick it up. To delete
 all cache volumes, or one repo's, while no runner is running:
 
 ```powershell
-docker volume ls -q --filter name=ldr- | ForEach-Object { docker volume rm $_ }
+docker volume ls -q --filter name=ldr- | Where-Object { $_ -notmatch '^ldr-(proxy|registry)-' } | ForEach-Object { docker volume rm $_ }
 ```
 
 ```powershell
@@ -315,6 +340,81 @@ docker volume ls -q --filter name=ldr-<owner>_<repo>- | ForEach-Object { docker 
 ```
 
 Set `CACHE_VOLUMES=false` in `.env` to turn this off.
+
+### Caching proxy
+
+The volumes above are per repo and per slot, so each starts empty and fills
+itself. The `proxy` service (Squid) sits in front of all of them: runners send
+their HTTP and HTTPS traffic through it, so a file is downloaded from the
+internet **once** and every later job, in any repo, gets it from this machine.
+Several jobs asking for the same file at the same time share one upstream
+download, and a download a job gives up on is still finished into the cache.
+That makes slow or flaky downloads much rarer and keeps you from being throttled
+by Maven Central, Gradle, npm, GitHub releases and the like.
+
+What is cached:
+
+| Kept until the cache is full | Always checked upstream |
+|---|---|
+| Released files: `.jar`, `.pom`, `.aar`, `.module`, `.zip`, `.tar.gz`, `.tgz`, `.whl`, `.deb`, `.rpm`, `.gem`, `.nupkg`, ... (JDKs, Gradle distributions, Maven/Gradle/npm/pip packages, apt packages) | Version lists (`maven-metadata.xml`, apt indexes) |
+| GitHub release assets (setup-java JDKs, many tools), cached without their per-request signature | Everything else follows the server's cache headers |
+
+GitHub's own services (`*.github.com`, `*.actions.githubusercontent.com`,
+`*.blob.core.windows.net`, `ghcr.io`) pass through untouched and uncached:
+the runner's connection to GitHub, checkout, artifacts and the Actions cache.
+
+**How it works.** HTTPS can only be cached if the proxy can read it, so the
+proxy decrypts it with its own certificate authority (CA), created on its first
+start and kept in the `ldr-proxy-ca` volume. It still checks each real
+server's certificate. At start, a runner gets the proxy's address and its CA
+certificate (volume `ldr-proxy-cert`, read-only) from the dispatcher, and
+`runner/entrypoint.sh`:
+
+- adds the CA to the system store and the system Java store;
+- sets `HTTP(S)_PROXY`/`NO_PROXY` (GitHub and local addresses go direct);
+- points `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+  `PIP_CERT` and `CURL_CA_BUNDLE` at the right files;
+- gives every JVM (Gradle, any JDK from `setup-java`) the trust store and proxy
+  through `JAVA_TOOL_OPTIONS`. Java prints `Picked up JAVA_TOOL_OPTIONS: ...`
+  once per JVM because of this.
+- sets the proxy for `apt`, which runs under `sudo`.
+
+If the proxy isn't running, runners start without it and jobs download
+directly. The cache is the `ldr-proxy-cache` volume (`PROXY_CACHE_MB`, default
+50 GB; the least useful files are dropped when full).
+
+Not covered: tools that ignore the proxy variables. Maven itself needs a
+`<proxy>` in `settings.xml`, although the Maven wrapper's download is covered.
+Containers a job starts with `docker` don't get the variables either; their
+image pulls go through the registry mirror below. A host that refuses the
+proxy's certificates (e.g. one that wants a client certificate) can be added to
+`PROXY_NO_BUMP` in `.env`. Watch what's served from cache with
+`docker logs -f ldr-proxy` (`TCP_HIT`/`TCP_MEM_HIT` = from cache,
+`TCP_MISS` = downloaded).
+
+### Docker Hub mirror
+
+Image pulls (`services:`, `container:`, Testcontainers, `docker run` in a step)
+are done by Docker on this machine, not inside the runner. The
+`registry-mirror` service is a pull-through cache of Docker Hub on
+`127.0.0.1:5000`: an image is fetched from Docker Hub once and later pulls get
+the local copy (volume `ldr-registry-cache`, kept for `REGISTRY_MIRROR_TTL`).
+Turn it on in Docker Desktop under **Settings → Docker Engine** by adding
+
+```json
+"registry-mirrors": ["http://localhost:5000"]
+```
+
+then **Apply & restart**. Only Docker Hub images use it; `ghcr.io`, `mcr.microsoft.com`
+and other registries are pulled directly. If the mirror is down, Docker falls
+back to Docker Hub.
+
+### Where the caches are stored
+
+All volumes live inside Docker's own disk. With Docker Desktop on Windows that
+is `%LOCALAPPDATA%\Docker\wsl\disk\docker_data.vhdx` by default. To keep it on
+another drive, change **Settings → Resources → Advanced → Disk image location**;
+Docker moves its images, containers and volumes there.
 
 ## Private-only protection
 

@@ -39,8 +39,6 @@ RUN set -eux; \
     rm -rf /tmp/clt /tmp/clt.zip; \
     chown -R runner:runner "$ANDROID_HOME"
 
-COPY --chmod=755 entrypoint.sh /entrypoint.sh
-
 USER runner
 RUN set -eux; \
     yes | sdkmanager --licenses > /dev/null; \
@@ -52,4 +50,6 @@ RUN set -eux; \
 RUN mkdir -p /home/runner/.gradle /home/runner/_work/_tool /home/runner/.cache \
              /home/runner/.npm /home/runner/.m2
 WORKDIR /home/runner
+# Last, so changing it doesn't rebuild the layers above.
+COPY --chmod=755 entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]

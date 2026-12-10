@@ -41,6 +41,14 @@
   .alert { margin-top: 16px; border: 1px solid var(--red); background: var(--red-bg); color: var(--red);
            border-radius: 10px; padding: 10px 14px; }
   .alert div + div { margin-top: 4px; }
+  .paused { margin-top: 16px; border: 1px solid var(--amber); background: var(--amber-bg); color: var(--amber);
+            border-radius: 10px; padding: 10px 14px; display: flex; justify-content: space-between;
+            align-items: center; gap: 12px; flex-wrap: wrap; }
+  .paused b { font-weight: 600; }
+  .pausebtn { font: inherit; font-size: 13px; font-weight: 500; border-radius: 6px; padding: 4px 12px; cursor: pointer;
+              border: 1px solid var(--amber); background: var(--panel); color: var(--amber); }
+  .pausebtn:hover { background: var(--amber-bg); }
+  .pausebtn:disabled { opacity: .6; cursor: default; }
   .owner { margin-top: 8px; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 12px; overflow: hidden; }
   .card-h { display: flex; justify-content: space-between; align-items: center; gap: 10px;
@@ -112,10 +120,11 @@
       <div class="sub">Private repos only · jobs labelled <span class="mono" id="req">local-docker</span></div>
     </div>
     <div class="sub"><span class="dot" id="dot"></span><span id="updated">connecting…</span>
-      <span class="who"><span id="user"></span> <button class="signout" id="pwOpen" type="button">change password</button> <button class="signout" id="tfaOpen" type="button">two-factor</button> <button class="signout" id="usersOpen" type="button" hidden>users</button> <button class="signout" id="settingsOpen" type="button" hidden>settings</button> <button class="signout" id="signout" type="button">sign out</button></span></div>
+      <span class="who"><span id="user"></span> <button class="signout" id="pwOpen" type="button">change password</button> <button class="signout" id="tfaOpen" type="button">two-factor</button> <button class="signout" id="usersOpen" type="button" hidden>users</button> <button class="signout" id="settingsOpen" type="button" hidden>settings</button> <button class="pausebtn" id="pauseBtn" type="button" hidden>pause new jobs</button> <button class="signout" id="signout" type="button">sign out</button></span></div>
   </header>
 
   <div id="alerts"></div>
+  <div id="pausedBanner"></div>
   <div class="tiles" id="tiles"></div>
 
   <div style="display:flex;justify-content:space-between;align-items:baseline">
@@ -244,6 +253,7 @@ function jobPill(j) {
     if (!j.local) return '<span class="pill p-queue">queued</span>';
     if (j.phase === "runner starting") return '<span class="pill p-start">runner starting</span>';
     if (j.phase === "waiting for free slot") return '<span class="pill p-queue">waiting for free slot</span>';
+    if (j.phase === "paused") return '<span class="pill p-queue">paused</span>';
     return '<span class="pill p-queue">queued</span>';
   }
   if (j.status === "waiting") return '<span class="pill p-gray">waiting for approval</span>';
@@ -294,9 +304,17 @@ function render() {
   $("alerts").innerHTML = alerts.length
     ? `<div class="alert">${alerts.map(a => `<div>${esc(a)}</div>`).join("")}</div>` : "";
 
+  // paused: say what is still running, so you know when it's safe to deploy
+  $("pauseBtn").textContent = data.paused ? "resume new jobs" : "pause new jobs";
+  const busy = containersUp;
+  $("pausedBanner").innerHTML = data.paused ? `<div class="paused"><div><b>Paused:</b> no new jobs are being taken.
+      ${busy ? `${busy} runner${busy === 1 ? " is" : "s are"} still running; wait for ${busy === 1 ? "it" : "them"} to finish before deploying.`
+             : "No runners are running: safe to deploy."}
+      ${queuedLocal ? ` ${queuedLocal} job${queuedLocal === 1 ? "" : "s"} queued on GitHub will start after you resume.` : ""}</div></div>` : "";
+
   $("tiles").innerHTML = `
     <div class="tile"><div class="k">Runner slots in use</div>
-      <div class="v">${containersUp} <small>/ ${max}${max === 0 ? " (paused)" : ""}</small></div>
+      <div class="v">${containersUp} <small>/ ${max}${data.paused || max === 0 ? " (paused)" : ""}</small></div>
       <div class="bar"><i style="width:${max ? Math.min(100, containersUp / max * 100) : (containersUp ? 100 : 0)}%"></i></div></div>
     <div class="tile"><div class="k">Running locally</div><div class="v">${running}</div></div>
     <div class="tile"><div class="k">Queued locally</div><div class="v">${queuedLocal}
@@ -399,6 +417,7 @@ async function poll() {
       $("user").textContent = data.user ? `${data.user}${data.role === "owner" ? " (owner)" : ""}` : "";
       $("usersOpen").hidden = data.role !== "owner";
       $("settingsOpen").hidden = data.role !== "owner";
+      $("pauseBtn").hidden = data.role !== "owner";
       if (data.must_change_password) { openPw(true); return; }
     }
   } catch (e) { /* shown as stale */ }
@@ -580,6 +599,18 @@ $("settingsForm").addEventListener("submit", ev => {
   if ($("setCpus").value.trim() !== settingsShown.runner_cpus) body.runner_cpus = $("setCpus").value.trim();
   if (!Object.keys(body).length) return say("settingsMsg", "Nothing changed.");
   saveSettings(body);
+});
+
+$("pauseBtn").addEventListener("click", async () => {
+  const pause = !data.paused;
+  if (!confirm(pause
+      ? "Pause new jobs?\n\nNo new runners will start, so queued jobs wait on GitHub. Jobs already running finish normally. Use this before deploying a change."
+      : "Resume new jobs?\n\nQueued jobs will be picked up again.")) return;
+  const btn = $("pauseBtn"); btn.disabled = true;
+  const [ok, status, j] = await api("/api/settings", { paused: pause });
+  btn.disabled = false;
+  if (!ok) return alert(j.message || `Failed (${status}).`);
+  data.paused = j.paused; render(); poll();
 });
 
 $("usersOpen").addEventListener("click", () => {
