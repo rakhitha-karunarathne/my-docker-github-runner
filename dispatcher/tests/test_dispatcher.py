@@ -289,25 +289,68 @@ class Spawn(unittest.TestCase):
         self.assertEqual(list(kwargs["volumes"]), [D.DOCKER_SOCK])
         self.assertNotIn(D.L_CACHE_SLOT, kwargs["labels"])
 
-    def _proxy(self, status="running", ip="172.17.0.9"):
+    def _proxy(self, status="running", ip="172.17.0.9", gateway=True):
         c = mock.Mock(status=status)
         c.attrs = {"NetworkSettings": {"Networks": {"bridge": {"IPAddress": ip}}}}
+        c.image.id = "sha256:proxy"
+        c.exec_run.return_value = mock.Mock(exit_code=0 if gateway else 1)
         return c
 
-    def test_runner_uses_running_caching_proxy(self):
+    def _spawn_with_proxy(self, proxy):
         d = bare_dispatcher(repos={"o": ["o/r"]})
         d.sock_gid = 0
-        d.dk.containers.get.return_value = self._proxy()
+        d.dk.containers.get.return_value = proxy
+        runner = mock.Mock(id="runner-id")
+        runner.name = "runner"
+        d.dk.containers.run.side_effect = [runner, b""]
         gh = FakeGH()
         gh.repo_fresh = mock.Mock(return_value=(200, {"private": True, "visibility": "private"}))
         gh.post = mock.Mock(return_value={"runner": {"id": 42}, "encoded_jit_config": "JIT"})
         self.assertTrue(d.spawn(gh, "o/r"))
-        kwargs = d.dk.containers.run.call_args.kwargs
+        return d
+
+    def test_runner_uses_running_caching_proxy_as_gateway(self):
+        d = self._spawn_with_proxy(self._proxy())
         d.dk.containers.get.assert_called_with(D.CACHE_PROXY_CONTAINER)
-        self.assertEqual(kwargs["environment"],
-                         {"JIT_CONFIG": "JIT", "LDR_PROXY": "http://172.17.0.9:3128"})
-        self.assertEqual(kwargs["volumes"][D.CACHE_PROXY_CERT_VOLUME],
+        first, helper = d.dk.containers.run.call_args_list
+        self.assertEqual(first.kwargs["environment"],
+                         {"JIT_CONFIG": "JIT", "LDR_PROXY": "http://172.17.0.9:3128",
+                          "LDR_GATEWAY": "172.17.0.9"})
+        self.assertEqual(first.kwargs["volumes"][D.CACHE_PROXY_CERT_VOLUME],
                          {"bind": "/etc/ldr-proxy", "mode": "ro"})
+        # route set by a helper in the runner's network; the runner gets no NET_ADMIN
+        self.assertNotIn("cap_add", first.kwargs)
+        self.assertEqual(helper.args, ("sha256:proxy",))
+        self.assertEqual(helper.kwargs["entrypoint"],
+                         ["ip", "route", "replace", "default", "via", "172.17.0.9"])
+        self.assertEqual(helper.kwargs["network_mode"], "container:runner-id")
+        self.assertEqual(helper.kwargs["cap_add"], ["NET_ADMIN"])
+        self.assertTrue(helper.kwargs["remove"])
+
+    def test_no_gateway_when_proxy_has_not_set_it_up(self):
+        d = self._spawn_with_proxy(self._proxy(gateway=False))
+        self.assertEqual(d.dk.containers.run.call_count, 1)
+        env = d.dk.containers.run.call_args.kwargs["environment"]
+        self.assertEqual(env["LDR_PROXY"], "http://172.17.0.9:3128")
+        self.assertNotIn("LDR_GATEWAY", env)
+
+    def test_gateway_can_be_turned_off(self):
+        with mock.patch.object(D, "CACHE_PROXY_GATEWAY", False):
+            d = self._spawn_with_proxy(self._proxy())
+        self.assertEqual(d.dk.containers.run.call_count, 1)
+        self.assertNotIn("LDR_GATEWAY", d.dk.containers.run.call_args.kwargs["environment"])
+
+    def test_runner_kept_when_routing_fails(self):
+        d = bare_dispatcher(repos={"o": ["o/r"]})
+        d.sock_gid = 0
+        d.dk.containers.get.return_value = self._proxy()
+        d.dk.containers.run.side_effect = [mock.Mock(id="r"), RuntimeError("no NET_ADMIN")]
+        gh = FakeGH()
+        gh.repo_fresh = mock.Mock(return_value=(200, {"private": True, "visibility": "private"}))
+        gh.post = mock.Mock(return_value={"runner": {"id": 42}, "encoded_jit_config": "JIT"})
+        gh.delete_runner = mock.Mock()
+        self.assertTrue(d.spawn(gh, "o/r"))
+        gh.delete_runner.assert_not_called()
 
     def test_runner_starts_without_proxy_that_is_missing_or_stopped(self):
         for get in (mock.Mock(side_effect=RuntimeError("no such container")),
@@ -315,11 +358,11 @@ class Spawn(unittest.TestCase):
                     mock.Mock(return_value=self._proxy(ip=""))):
             d = bare_dispatcher(repos={"o": ["o/r"]})
             d.dk.containers.get = get
-            self.assertIsNone(D.cache_proxy_url(d.dk))
+            self.assertIsNone(D.cache_proxy(d.dk))
 
     def test_caching_proxy_can_be_turned_off(self):
         with mock.patch.object(D, "CACHE_PROXY", False), \
-             mock.patch.object(D, "cache_proxy_url", side_effect=AssertionError("looked up")):
+             mock.patch.object(D, "cache_proxy", side_effect=AssertionError("looked up")):
             kwargs = self._spawn_with([])
         self.assertNotIn("LDR_PROXY", kwargs["environment"])
         self.assertNotIn(D.CACHE_PROXY_CERT_VOLUME, kwargs["volumes"])

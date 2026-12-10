@@ -98,6 +98,12 @@ CACHE_PROXY_CONTAINER = os.environ.get("CACHE_PROXY_CONTAINER", f"{NAME_PREFIX}-
 CACHE_PROXY_CERT_VOLUME = os.environ.get("CACHE_PROXY_CERT_VOLUME", f"{NAME_PREFIX}-proxy-cert").strip()
 CACHE_PROXY_PORT = 3128
 CACHE_PROXY_CERT_DIR = "/etc/ldr-proxy"
+# The proxy is also the runners' default gateway, so web traffic from tools that
+# ignore the proxy variables (Maven, ...) is cached too. Only when the proxy says
+# its gateway is set up (this file exists in it). Set CACHE_PROXY_GATEWAY=false
+# to leave runners on Docker's normal route.
+CACHE_PROXY_GATEWAY = os.environ.get("CACHE_PROXY_GATEWAY", "true").strip().lower() not in ("0", "false", "no", "off")
+CACHE_PROXY_GATEWAY_READY = "/run/ldr-gateway"
 
 # container labels
 L_APP = "gh-dispatcher"
@@ -321,8 +327,9 @@ def cache_volume(full: str, vol: str, slot: int) -> str:
     return f"{CACHE_VOLUME_PREFIX}-{owner}_{repo}-{vol}-{slot}".lower()
 
 
-def cache_proxy_url(dk: docker.DockerClient) -> str | None:
-    """http://<ip>:3128 of the running caching proxy on the default bridge, or None."""
+def cache_proxy(dk: docker.DockerClient) -> dict | None:
+    """The running caching proxy on the default bridge, or None:
+    {"url": "http://<ip>:3128", "ip": ..., "image": <image id>, "gateway": bool}."""
     try:
         c = dk.containers.get(CACHE_PROXY_CONTAINER)
         if c.status != "running":
@@ -331,7 +338,30 @@ def cache_proxy_url(dk: docker.DockerClient) -> str | None:
     except Exception as e:
         log.debug("caching proxy %s: %s", CACHE_PROXY_CONTAINER, e)
         return None
-    return f"http://{ip}:{CACHE_PROXY_PORT}" if ip else None
+    if not ip:
+        return None
+    gateway = False
+    if CACHE_PROXY_GATEWAY:
+        try:
+            gateway = c.exec_run(["test", "-e", CACHE_PROXY_GATEWAY_READY]).exit_code == 0
+        except Exception as e:
+            log.debug("caching proxy gateway check: %s", e)
+    return {"url": f"http://{ip}:{CACHE_PROXY_PORT}", "ip": ip,
+            "image": c.image.id, "gateway": gateway}
+
+
+def route_via_gateway(dk: docker.DockerClient, runner, proxy: dict) -> bool:
+    """Make the proxy the default gateway of the runner's network. A short-lived
+    helper (the proxy's image, which has `ip`) joins the runner's network with
+    NET_ADMIN; the runner itself never gets it, so jobs can't change the route."""
+    try:
+        dk.containers.run(proxy["image"], entrypoint=["ip", "route", "replace", "default", "via", proxy["ip"]],
+                          network_mode=f"container:{runner.id}", cap_add=["NET_ADMIN"],
+                          user="root", remove=True)
+        return True
+    except Exception as e:
+        log.warning("could not route %s through the caching proxy: %s", runner.name, e)
+        return False
 
 
 def kill_container(c) -> None:
@@ -743,16 +773,18 @@ class Dispatcher:
             for vol, path in CACHE_MOUNTS.items():
                 volumes[cache_volume(full, vol, slot)] = {"bind": path, "mode": "rw"}
         environment = {"JIT_CONFIG": resp["encoded_jit_config"]}
-        if CACHE_PROXY:
-            proxy = cache_proxy_url(self.dk)
-            if proxy:
-                environment["LDR_PROXY"] = proxy
-                volumes[CACHE_PROXY_CERT_VOLUME] = {"bind": CACHE_PROXY_CERT_DIR, "mode": "ro"}
-            else:
-                log.warning("caching proxy %s is not running: %s runs without it",
-                            CACHE_PROXY_CONTAINER, name)
+        proxy = cache_proxy(self.dk) if CACHE_PROXY else None
+        if proxy:
+            environment["LDR_PROXY"] = proxy["url"]
+            volumes[CACHE_PROXY_CERT_VOLUME] = {"bind": CACHE_PROXY_CERT_DIR, "mode": "ro"}
+            if proxy["gateway"]:
+                # The entrypoint waits for this route before the job starts.
+                environment["LDR_GATEWAY"] = proxy["ip"]
+        elif CACHE_PROXY:
+            log.warning("caching proxy %s is not running: %s runs without it",
+                        CACHE_PROXY_CONTAINER, name)
         try:
-            self.dk.containers.run(
+            runner = self.dk.containers.run(
                 RUNNER_IMAGE, detach=True, name=name,
                 environment=environment,
                 labels=labels,
@@ -763,6 +795,8 @@ class Dispatcher:
         except Exception:
             gh.delete_runner(full, rid)
             raise
+        if proxy and proxy["gateway"]:
+            route_via_gateway(self.dk, runner, proxy)
         log.info("started runner %s for %s", name, full)
         return True
 
