@@ -60,10 +60,11 @@ The dashboard port is published on `127.0.0.1` only (R-SEC-8).
 |---|---|
 | `dispatcher/dispatcher.py` | The whole dispatcher: GitHub client, dispatch loop, watchdog, dashboard server, sign-in, user commands. |
 | `dispatcher/web/index.html` | The dashboard: one static page with inline CSS and JS that polls `/api/status`. |
+| `dispatcher/web/cache.html` | The cache management page, built the same way. |
 | `dispatcher/web/login.html` | The sign-in page; the server fills in its message. |
 | `dispatcher/tests/test_dispatcher.py` | Unit tests; GitHub and Docker are faked. |
 | `runner/Dockerfile`, `runner/entrypoint.sh` | The runner image: `actions-runner` plus docker compose, JDK 21 and the Android SDK in `/opt/android-sdk`; the entrypoint starts `run.sh --jitconfig`. |
-| `proxy/` | The caching proxy image: Squid with OpenSSL, its config, an entrypoint that creates its CA and sets up the gateway rules, and the store-ID helper for GitHub release assets. |
+| `proxy/` | The caching proxy image: Squid with OpenSSL, its config, an entrypoint that creates its CA and sets up the gateway rules, the store-ID helper for GitHub release assets, and the cache manager (`cache_manager.py`: statistics, hourly clean-up, settings, API). |
 | `docker-compose.yml` | The dispatcher, the caching proxy, the Docker Hub mirror (`registry:3`), and the build-only runner image. |
 | `secrets/tokens/<owner>.txt` | Fine-grained GitHub tokens, one per owner (git-ignored). |
 | `secrets/dashboard/` | `users.txt` and `jwt.key` (git-ignored, created at runtime). |
@@ -190,6 +191,7 @@ Every `WATCHDOG_SECONDS` the watchdog:
 | GET | `/login` | no | sign-in page; redirects to `/` if already signed in |
 | POST | `/login` | no | form post; sets the token cookie and redirects (303) |
 | GET | `/`, `/index.html` | yes | dashboard page; redirects to `/login` if signed out |
+| GET | `/cache` | yes | cache management page |
 | GET | `/api/status` | yes | snapshot + `user`, `role`, `totp`, `must_change_password`, `csrf`; only the account fields while a password change is pending |
 | GET | `/api/users` | owner | list of users (no hashes or secrets) |
 | POST | `/logout` | yes | clears the cookie |
@@ -201,6 +203,19 @@ Every `WATCHDOG_SECONDS` the watchdog:
 | POST | `/api/kill` | yes | `{container}`, force-kill one runner |
 | GET | `/api/settings` | owner | runner settings: value, default and whether it is overridden |
 | POST | `/api/settings` | owner | `{max_runners, runner_memory, runner_cpus, paused}`; `null` resets one to its default |
+| GET | `/api/cache/status`, `/api/cache/entries`, `/api/cache/settings` | yes | passed on to the proxy's `GET /v1/...` (below); 503 if the proxy is off |
+| POST | `/api/cache/settings` | owner | passed on to `PUT /v1/settings` |
+| POST | `/api/cache/cleanup` | owner | passed on to `POST /v1/cleanup` |
+
+The proxy's own API (JSON over the Unix socket `/run/ldr-cache/api.sock`, no sign-in;
+only the dispatcher can reach it):
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/v1/status` | disk space used, maximum, its default, free disk space, number of files, total uses and bytes saved, last clean-up |
+| GET | `/v1/entries?q=&sort=&order=&offset=&limit=` | cached files: `url`, `size`, `downloaded`, `valid_until`, `times_used`, `last_requested`, `saved_kb` |
+| GET, PUT | `/v1/settings` | `max_mb` and `extensions` (one comma-separated string); `null` resets one to its default |
+| POST | `/v1/cleanup` | `{older_than_days, dry_run}`: deletes files downloaded before that, or only counts them |
 
 Every request first passes a **Host allow-list** check (localhost and
 `DASHBOARD_ALLOWED_HOSTS`). Every POST also passes an **Origin** check. Signed-in
@@ -316,7 +331,9 @@ cookie.
 | Security events | memory, the last 50 | Also written to the dispatcher log. |
 | Download caches of repo *r*, runner slot *n* | Docker volumes `<CACHE_VOLUME_PREFIX>-<owner>_<repo>-<part>-<n>` on `~/.gradle`, `~/_work/_tool`, `~/.cache`, `~/.npm`, `~/.m2`, `/opt/android-sdk` | Persist between jobs. A runner takes the lowest slot no other container of its repo holds (label `gh-dispatcher.cache-slot`), so two live runners never share one, and repos never share caches. |
 
-| Shared download cache | Docker volume `<RUNNER_NAME_PREFIX>-proxy-cache` (Squid `ufs` store) | All repos. Up to `PROXY_CACHE_MB`; the least useful files go first when full. |
+| Shared download cache | Docker volume `<RUNNER_NAME_PREFIX>-proxy-cache` (Squid `ufs` store) | All repos. Up to the maximum size (`PROXY_CACHE_MB` or the dashboard's override); the least recently used files go first when full, expired ones every hour. |
+| Cache statistics and settings | Docker volume `<prefix>-proxy-state`: `stats.db` (SQLite), `settings.json` (overrides), `managed.conf` (generated Squid config), `access.log` (read and rotated by the cache manager) | Persist across restarts. Counts of a file go when it is deleted; the totals stay. |
+| Cache API socket | Docker volume `<prefix>-proxy-api` (`api.sock`) | Mounted only into the proxy and the dispatcher. |
 | Proxy CA | `<prefix>-proxy-ca` (key and certificate), `<prefix>-proxy-cert` (certificate only, mounted read-only into runners) | Created on the proxy's first start; valid 10 years. Delete both volumes to make a new one. |
 | Docker Hub images | Docker volume `<prefix>-registry-cache` | Kept for `REGISTRY_MIRROR_TTL` after they were fetched. |
 
@@ -343,9 +360,11 @@ the private-only rule exists to keep it that way.
 than GitHub's own. Anyone with the Docker socket, including every job, could
 already read that volume; the key never goes into a runner. The proxy's cache
 is shared by all repos: it holds only what upstream servers sent, keyed by URL,
-so a job can't place its own content under another URL. A private response
-(e.g. a package fetched with credentials) can be served to another repo's job
-that asks for the same URL; this was accepted for a single-owner machine.
+so a job can't place its own content under another URL. Responses
+marked `private` or `no-store`, and answers to requests with credentials that the
+server doesn't mark as shareable, aren't stored, so they never reach another
+repo's job. The cache API has no network port: it is a Unix socket in a volume
+only the proxy and the dispatcher mount.
 The proxy has `NET_ADMIN`, which covers only its own network namespace. Runners
 don't get it.
 
@@ -358,6 +377,7 @@ All settings come from environment variables (see `.env.example`):
   `CACHE_VOLUMES`, `CACHE_VOLUME_PREFIX`, `CACHE_PROXY`,
   `CACHE_PROXY_GATEWAY`.
 - **Caching proxy and mirror (compose services):** `PROXY_CACHE_MB`,
+  `PROXY_CACHE_EXTENSIONS` (defaults that owners can override on the cache page),
   `PROXY_MEMORY_CACHE_MB`, `PROXY_NO_BUMP`, `PROXY_GATEWAY`, `REGISTRY_MIRROR_PORT`,
   `REGISTRY_MIRROR_TTL`.
   `MAX_RUNNERS`, `RUNNER_MEMORY` and `RUNNER_CPUS` are defaults that owners can
@@ -371,6 +391,7 @@ All settings come from environment variables (see `.env.example`):
 
 ## 8. Testing
 
+`proxy/tests/` covers the cache manager with faked Squid files and logs.
 `dispatcher/tests/test_dispatcher.py` uses `unittest` with fake GitHub and
 Docker objects, so it needs no network or daemon (R-NF-3). It covers:
 
@@ -400,6 +421,9 @@ every push to `main` and every pull request.
 | JIT, per-repo, ephemeral runners | One job per clean container; no long-lived registration; the token never reaches the job | A container start per job |
 | Cache volumes per repo and runner slot | Jobs skip re-downloading tools and dependencies; repos can't poison each other's caches; Gradle locks and the tool cache can't be shared between containers | Disk grows with repos × concurrent jobs per repo |
 | One shared caching proxy (Squid, TLS bump) in front of all runners | A file is fetched upstream once for all repos and slots; concurrent requests share one fetch; fewer failed downloads and no throttling | Runners must trust the proxy's CA; containers jobs start bypass it; one Squid process serves hits at about 10 MB/s on this machine |
+| Upstream cache headers are always followed; our own lifetimes only fill gaps | Nothing is kept longer than its server allows, and private responses aren't shared | Files with short lifetimes (Google Maven: 24 h) are downloaded again, because expired ones are deleted hourly |
+| A cache manager beside Squid, reading Squid's files and log | Squid stays a standard build; if the manager fails, caching goes on. (Squid's own object report never finishes in 6.14.) | Usage counts only what the log shows; changing a setting reloads Squid, which refuses new connections for about half a second |
+| Cache API on a Unix socket | Runners share the proxy's network, so any port would be reachable from jobs | Only containers on the same Docker host can use it |
 | The proxy is also the runners' default gateway | Tools that ignore proxy variables (Maven) are cached without per-tool setup | Running jobs lose their network if the proxy stops; the proxy needs `NET_ADMIN`; responses aren't cached when a CDN gives the runner and Squid different addresses |
 | Docker Hub pull-through mirror | Image pulls by the host's Docker, which the proxy can't see, are cached too | Needs `registry-mirrors` in Docker's engine settings; Docker Hub images only |
 | Host Docker socket | Jobs can build and run images with no nested Docker | Root-equivalent on the VM; limited to private repos |

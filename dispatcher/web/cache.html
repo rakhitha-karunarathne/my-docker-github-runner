@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cache management</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #646d78; --line: #e3e6ea;
+    --blue: #1f6feb; --blue-bg: #e7f0fe; --amber: #9a6700; --amber-bg: #fff4d6;
+    --green: #1a7f37; --green-bg: #e3f5e8; --red: #c62828; --red-bg: #fde8e8;
+    --violet: #6f42c1; --violet-bg: #efe9fb; --gray-bg: #eef0f2;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e1116; --panel: #161b22; --text: #e6edf3; --muted: #8b949e; --line: #2a313b;
+      --blue: #58a6ff; --blue-bg: #13243d; --amber: #d29922; --amber-bg: #2e2410;
+      --green: #3fb950; --green-bg: #132a1b; --red: #f85149; --red-bg: #3a1618;
+      --violet: #bc8cff; --violet-bg: #261c3d; --gray-bg: #21262d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 24px 20px 48px; }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 28px 0 10px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); margin-right: 6px; }
+  .dot.stale { background: var(--red); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 18px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .tile .k { color: var(--muted); font-size: 12px; }
+  .tile .v { font-size: 22px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .tile .v small { font-size: 13px; color: var(--muted); font-weight: 400; }
+  .bar { height: 4px; background: var(--gray-bg); border-radius: 2px; margin-top: 8px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--blue); }
+  .alert { margin-top: 16px; border: 1px solid var(--red); background: var(--red-bg); color: var(--red);
+           border-radius: 10px; padding: 10px 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 12px; overflow: hidden; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { padding: 8px 14px; text-align: left; vertical-align: middle; border-top: 1px solid var(--line); }
+  th { font-weight: 500; color: var(--muted); font-size: 12px; border-top: 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  th button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+  th button:hover, th button.on { color: var(--text); }
+  .url { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; word-break: break-all; min-width: 260px; }
+  .expired { color: var(--amber); }
+  .empty { padding: 22px; text-align: center; color: var(--muted); }
+  .wrap { overflow-x: auto; }
+  .tools { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  .pager { display: flex; align-items: center; gap: 8px; }
+  input { font: inherit; padding: 7px 10px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+  .tools input { background: var(--panel); width: min(380px, 100%); }
+  .btn { font: inherit; font-size: 13px; padding: 6px 14px; border-radius: 8px; cursor: pointer;
+         border: 1px solid var(--line); background: transparent; color: var(--text); }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn.danger { color: var(--red); border-color: var(--red); }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+  .panels .card { padding: 16px; margin: 0; }
+  .panels h3 { margin: 0 0 4px; font-size: 15px; }
+  .panels label { display: block; font-size: 13px; margin: 12px 0 4px; }
+  .panels .full { width: 100%; }
+  .row { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  .msg { font-size: 13px; margin-top: 12px; }
+  .msg.err { color: var(--red); }
+  .msg.ok { color: var(--green); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Cache management</h1>
+      <div class="sub">Downloads kept by the caching proxy and shared by all runners</div>
+    </div>
+    <div class="sub"><a href="/">← Local runners</a></div>
+  </header>
+
+  <div id="alert"></div>
+  <div class="tiles" id="tiles"></div>
+
+  <div id="controls" hidden>
+    <h2>Manage</h2>
+    <div class="panels">
+      <form class="card" id="settingsForm">
+        <h3>Settings</h3>
+        <div class="sub">Saving makes the proxy refuse new connections for about half a second. Downloads in progress go on.</div>
+        <label for="maxGb">Maximum disk space (GB)</label>
+        <input id="maxGb" class="full" type="number" min="0.1" step="any" required>
+        <div class="sub" id="infoMax"></div>
+        <label for="exts">File extensions to keep longer (comma-separated)</label>
+        <input id="exts" class="full" maxlength="3000" autocomplete="off" spellcheck="false" placeholder="none, e.g. zip,tar.gz">
+        <div class="sub">What the server says about caching is always followed. These files are kept for at least
+          90 days when it says nothing. Maven Central and GitHub release files always are.</div>
+        <div class="row">
+          <button class="btn primary" type="submit">Save</button>
+          <button class="btn" type="button" id="reset">Reset to defaults</button>
+        </div>
+        <div class="msg" id="settingsMsg" role="status"></div>
+      </form>
+      <form class="card" id="cleanForm">
+        <h3>Delete old files</h3>
+        <div class="sub">Deletes files downloaded more than this many days ago, even if they are still used.
+          They are downloaded again when a job needs them.</div>
+        <label for="days">Older than (days)</label>
+        <input id="days" class="full" type="number" min="0" max="36500" step="any" value="30" required>
+        <div class="row"><button class="btn danger" type="submit">Delete…</button></div>
+        <div class="msg" id="cleanMsg" role="status"></div>
+      </form>
+    </div>
+  </div>
+
+  <h2>Cached files</h2>
+  <div class="tools">
+    <input id="q" type="search" placeholder="Filter by URL" aria-label="Filter by URL">
+    <div class="pager sub"><span id="range"></span>
+      <button class="btn" id="prev" type="button">Previous</button>
+      <button class="btn" id="next" type="button">Next</button></div>
+  </div>
+  <div class="card"><div class="wrap" id="files"></div></div>
+</main>
+
+<script>
+"use strict";
+const PAGE = 50;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const view = { q: "", sort: "last_requested", order: "desc", offset: 0 };
+let csrf = "", shown = {};
+
+function size(b) {
+  const units = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (b >= 1024 && i < units.length - 1) { b /= 1024; i++; }
+  return `${i && b < 100 ? b.toFixed(1) : Math.round(b)} ${units[i]}`;
+}
+function span(sec) {
+  sec = Math.max(0, sec);
+  return sec < 60 ? `${Math.floor(sec)}s` : sec < 3600 ? `${Math.floor(sec / 60)}m`
+    : sec < 172800 ? `${Math.floor(sec / 3600)}h` : `${Math.floor(sec / 86400)}d`;
+}
+const full = t => new Date(t * 1000).toLocaleString();
+const ago = t => t ? `<span title="${esc(full(t))}">${span(Date.now() / 1000 - t)} ago</span>` : "–";
+const validity = t => t <= Date.now() / 1000
+  ? `<span class="expired" title="${esc(full(t))}">expired</span>`
+  : `<span title="${esc(full(t))}">${span(t - Date.now() / 1000)} left</span>`;
+const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? "" : "s"}`;
+function say(id, text, kind) { $(id).textContent = text || ""; $(id).className = "msg " + (kind || ""); }
+
+// Returns [ok, body]. A body makes it a POST.
+async function api(path, body) {
+  try {
+    const r = await fetch(path, body === undefined ? { cache: "no-store" } : {
+      method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(body) });
+    if (r.status === 401) { location.href = "/login?e=expired"; return [false, {}]; }
+    const j = await r.json().catch(() => ({}));
+    return [r.ok, r.ok ? j : { message: j.message || `Failed (${r.status}).` }];
+  } catch (e) { return [false, { message: "Can't reach the dispatcher." }]; }
+}
+
+async function loadStatus() {
+  const [ok, s] = await api("/api/cache/status");
+  $("alert").innerHTML = ok ? "" : `<div class="alert">${esc(s.message)}</div>`;
+  if (!ok) { $("tiles").innerHTML = ""; return; }
+  const c = s.last_cleanup, t = s.totals;
+  $("tiles").innerHTML = `
+    <div class="tile"><div class="k">Disk space used</div>
+      <div class="v">${size(s.used_bytes)} <small>/ ${size(s.max_bytes)}</small></div>
+      <div class="bar"><i style="width:${Math.min(100, s.used_bytes / s.max_bytes * 100)}%"></i></div>
+      <div class="sub">${size(s.disk_free_bytes)} free on Docker's disk</div></div>
+    <div class="tile"><div class="k">Files</div><div class="v">${s.files.toLocaleString()}</div></div>
+    <div class="tile"><div class="k">Times served from cache</div><div class="v">${t.uses.toLocaleString()}</div>
+      <div class="sub">${t.since ? "since " + esc(new Date(t.since * 1000).toLocaleDateString()) : "nothing yet"}</div></div>
+    <div class="tile"><div class="k">Download saved</div><div class="v">${size(t.saved)}</div></div>
+    <div class="tile"><div class="k">Last clean-up of expired files</div>
+      <div class="v">${c ? ago(c.time) : "–"}</div>
+      <div class="sub">${c ? `${plural(c.files, "file")}, ${size(c.bytes)}` : "runs every hour"}</div></div>`;
+}
+
+const COLUMNS = [["url", "File"], ["size", "Size"], ["downloaded", "Downloaded"], ["valid_until", "Valid"],
+                 ["times_used", "Times used"], ["last_requested", "Last requested"], ["saved_kb", "Saved"]];
+let request = 0;
+async function loadFiles() {
+  const mine = ++request;
+  const [ok, j] = await api("/api/cache/entries?" + new URLSearchParams({ ...view, limit: PAGE }));
+  if (mine !== request) return;  // a newer filter or page was asked for meanwhile
+  if (!ok) { $("files").innerHTML = `<div class="empty">${esc(j.message)}</div>`; $("range").textContent = "";
+             $("prev").disabled = $("next").disabled = true; return; }
+  if (!j.entries.length && view.offset) { view.offset = 0; return loadFiles(); }
+  $("range").textContent = j.total
+    ? `${j.offset + 1}–${j.offset + j.entries.length} of ${j.total.toLocaleString()} (${size(j.size)})` : "";
+  $("prev").disabled = !view.offset;
+  $("next").disabled = j.offset + j.entries.length >= j.total;
+  $("files").innerHTML = j.entries.length ? `<table><tr>${COLUMNS.map(([k, name], i) =>
+      `<th class="${i ? "num" : ""}"><button type="button" data-sort="${k}" class="${view.sort === k ? "on" : ""}">${name}${
+        view.sort === k ? (view.order === "asc" ? " ↑" : " ↓") : ""}</button></th>`).join("")}</tr>
+    ${j.entries.map(e => `<tr><td class="url">${esc(e.url)}</td><td class="num">${size(e.size)}</td>
+      <td class="num">${ago(e.downloaded)}</td><td class="num">${validity(e.valid_until)}</td>
+      <td class="num">${e.times_used.toLocaleString()}</td><td class="num">${ago(e.last_requested)}</td>
+      <td class="num">${Math.round(e.saved_kb).toLocaleString()} KB</td></tr>`).join("")}</table>`
+    : `<div class="empty">${view.q ? "No cached file matches." : "Nothing is cached yet."}</div>`;
+}
+
+const gb = mb => String(+(mb / 1024).toFixed(3));
+function showSettings(s) {
+  shown = { gb: gb(s.max_mb.value), exts: s.extensions.value };
+  $("maxGb").value = shown.gb;
+  $("exts").value = shown.exts;
+  $("infoMax").textContent = (s.max_mb.overridden ? "Changed here. Default: " : "Using the default: ") + gb(s.max_mb.default)
+    + " GB. When full, the files unused for longest are deleted first.";
+}
+async function loadSettings() {
+  const [ok, j] = await api("/api/cache/settings");
+  if (ok) showSettings(j.settings); else say("settingsMsg", j.message, "err");
+}
+async function saveSettings(body) {
+  const [ok, j] = await api("/api/cache/settings", body);
+  say("settingsMsg", ok ? "Saved." : j.message, ok ? "ok" : "err");
+  if (ok) { showSettings(j.settings); loadStatus(); loadFiles(); }
+}
+$("settingsForm").addEventListener("submit", ev => {
+  ev.preventDefault();
+  const body = {};
+  if ($("maxGb").value !== shown.gb) body.max_mb = Math.round(Number($("maxGb").value) * 1024);
+  if ($("exts").value.trim() !== shown.exts) body.extensions = $("exts").value;
+  if (!Object.keys(body).length) return say("settingsMsg", "Nothing changed.");
+  saveSettings(body);
+});
+$("reset").addEventListener("click", () => {
+  if (confirm("Use the configured defaults for the maximum size and the extensions?"))
+    saveSettings({ max_mb: null, extensions: null });
+});
+
+$("cleanForm").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const days = Number($("days").value), btn = ev.submitter;
+  if (btn) btn.disabled = true;
+  try {
+    const [ok, p] = await api("/api/cache/cleanup", { older_than_days: days, dry_run: true });
+    if (!ok) return say("cleanMsg", p.message, "err");
+    if (!p.files) return say("cleanMsg", "No files are that old.");
+    if (!confirm(`Delete ${plural(p.files, "file")} (${size(p.bytes)}) downloaded more than ${plural(days, "day")} ago?`))
+      return say("cleanMsg", "");
+    say("cleanMsg", "Deleting…");
+    const [done, d] = await api("/api/cache/cleanup", { older_than_days: days, dry_run: false });
+    say("cleanMsg", done ? `Deleted ${plural(d.files, "file")} (${size(d.bytes)}).` : d.message, done ? "ok" : "err");
+    loadStatus(); loadFiles();
+  } finally { if (btn) btn.disabled = false; }
+});
+
+let typing;
+$("q").addEventListener("input", () => {
+  clearTimeout(typing);
+  typing = setTimeout(() => { view.q = $("q").value.trim(); view.offset = 0; loadFiles(); }, 250);
+});
+$("prev").addEventListener("click", () => { view.offset = Math.max(0, view.offset - PAGE); loadFiles(); });
+$("next").addEventListener("click", () => { view.offset += PAGE; loadFiles(); });
+$("files").addEventListener("click", ev => {
+  const b = ev.target.closest("button[data-sort]");
+  if (!b) return;
+  if (view.sort === b.dataset.sort) view.order = view.order === "asc" ? "desc" : "asc";
+  else { view.sort = b.dataset.sort; view.order = b.dataset.sort === "url" ? "asc" : "desc"; }
+  view.offset = 0; loadFiles();
+});
+
+(async () => {
+  const [ok, me] = await api("/api/status");
+  if (ok) { csrf = me.csrf; if (me.role === "owner") { $("controls").hidden = false; loadSettings(); } }
+  loadStatus(); loadFiles();
+  setInterval(() => { if (!document.hidden) { loadStatus(); loadFiles(); } }, 30000);
+})();
+</script>
+</body>
+</html>

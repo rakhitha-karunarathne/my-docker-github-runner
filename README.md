@@ -254,6 +254,7 @@ Polling only makes outgoing calls, so nothing on your PC is exposed.
 
 ```powershell
 docker run --rm -v "${PWD}/dispatcher:/app" -w /app gh-runner-dispatcher:latest python -m unittest discover -s tests -t . -v
+docker run --rm -v "${PWD}/proxy:/app" -w /app gh-runner-dispatcher:latest python -m unittest discover -s tests -t . -v
 ```
 
 They need no network and no Docker daemon (GitHub and Docker are faked). CI
@@ -352,12 +353,35 @@ download, and a download a job gives up on is still finished into the cache.
 That makes slow or flaky downloads much rarer and keeps you from being throttled
 by Maven Central, Gradle, npm, GitHub releases and the like.
 
-What is cached:
+**What is cached is up to the upstream server.** Its `Cache-Control` and `Expires`
+headers are always followed: `no-store` and `private` responses are never stored,
+and a file is served from here only as long as the server allows (about a year for
+npm, crates.io and nodejs.org; 24 hours for Google's Maven repository and NuGet).
+Only when a server doesn't say how long, these times apply:
 
-| Kept until the cache is full | Always checked upstream |
+| Files | Kept for |
 |---|---|
-| Released files: `.jar`, `.pom`, `.aar`, `.module`, `.zip`, `.tar.gz`, `.tgz`, `.whl`, `.deb`, `.rpm`, `.gem`, `.nupkg`, ... (JDKs, Gradle distributions, Maven/Gradle/npm/pip packages, apt packages) | Version lists (`maven-metadata.xml`, apt indexes) |
-| GitHub release assets (setup-java JDKs, many tools), cached without their per-request signature | Everything else follows the server's cache headers |
+| Maven Central and GitHub release files (JDKs, Gradle distributions, many tools), and the file extensions you list | 90 days to a year |
+| Version lists (`maven-metadata.xml`, apt indexes) | always checked upstream |
+| Everything else | a fifth of the time since it last changed, at most 3 days |
+
+GitHub release files are cached without their per-request signature. Expired files
+are deleted every hour. When the cache reaches its maximum size, the files that
+haven't been used for longest are deleted first.
+
+**Cache management.** The dashboard's **cache** page shows the disk space used, how
+much download was saved, and every cached file with its size, when it was
+downloaded, how long it is valid, how often and when it was last used. Owners can
+also change there:
+
+| Setting | Default from `.env` | Notes |
+|---|---|---|
+| Maximum disk space | `PROXY_CACHE_MB` (131072 = 128 GB) | Lowering it deletes the least recently used files right away |
+| File extensions to keep longer | `PROXY_CACHE_EXTENSIONS` (empty) | One comma-separated list, e.g. `zip,tar.gz`. Never overrides what the server says |
+
+and delete all files downloaded more than a number of days ago. Changing a setting
+makes the proxy refuse new connections for about half a second; downloads in
+progress go on. Use counts start when this version is first deployed.
 
 GitHub's own services (`*.github.com`, `*.actions.githubusercontent.com`,
 `*.blob.core.windows.net`, `ghcr.io`) pass through untouched and uncached:
@@ -398,7 +422,7 @@ If the proxy isn't running, runners start without it and jobs download
 directly. A runner that already started depends on it, though: stopping or
 recreating the proxy breaks the network of running jobs, so wait for them to
 finish first. The cache is the `ldr-proxy-cache` volume (`PROXY_CACHE_MB`, default
-50 GB; the least useful files are dropped when full).
+128 GB); its statistics and changed settings are in `ldr-proxy-state`.
 
 Not covered: containers a job starts with `docker`. They have their own network
 and connect directly; their image pulls go through the registry mirror below. A
@@ -406,7 +430,8 @@ tool with its own built-in CA list rejects the proxy's certificates. Such a
 tool's host, or one that wants a client certificate, can be added to
 `PROXY_NO_BUMP` in `.env`. Watch what's served from cache with
 `docker logs -f ldr-proxy` (`TCP_HIT`/`TCP_MEM_HIT` = from cache,
-`TCP_MISS` = downloaded).
+`TCP_REFRESH_UNMODIFIED` = checked upstream, unchanged, from cache; `TCP_MISS` =
+downloaded). Query strings are left out, as they can hold signed tokens.
 
 ### Docker Hub mirror
 

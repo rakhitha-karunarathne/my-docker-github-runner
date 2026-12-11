@@ -21,11 +21,13 @@ import getpass
 import hashlib
 import hmac
 import html
+import http.client
 import logging
 import os
 import re
 import secrets
 import signal
+import socket
 import sys
 import threading
 import time
@@ -104,6 +106,9 @@ CACHE_PROXY_CERT_DIR = "/etc/ldr-proxy"
 # to leave runners on Docker's normal route.
 CACHE_PROXY_GATEWAY = os.environ.get("CACHE_PROXY_GATEWAY", "true").strip().lower() not in ("0", "false", "no", "off")
 CACHE_PROXY_GATEWAY_READY = "/run/ldr-gateway"
+# The proxy's management API (proxy/cache_manager.py): HTTP over a Unix socket in a
+# volume only the proxy and this container mount, so jobs can't reach it.
+CACHE_API_SOCKET = os.environ.get("CACHE_API_SOCKET", "/run/ldr-cache/api.sock")
 
 # container labels
 L_APP = "gh-dispatcher"
@@ -546,6 +551,54 @@ def update_settings(actor: str, changes: dict) -> tuple[int, dict]:
     else:
         message = "Saved. New limits apply to runners started from now on."
     return 200, dict(runner_settings(), paused=paused(), message=message)
+
+
+# --------------------------------------------------------------------------- #
+# Cache management: the dashboard's access to the caching proxy's API
+# --------------------------------------------------------------------------- #
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def cache_api(method: str, path: str, body: dict | None = None, timeout: float = 30) -> tuple[int, dict]:
+    """Call the caching proxy's API. 503 if the proxy isn't running."""
+    conn = UnixHTTPConnection(CACHE_API_SOCKET, timeout)
+    try:
+        conn.request(method, path, None if body is None else json.dumps(body),
+                     {"Content-Type": "application/json"})
+        r = conn.getresponse()
+        out = json.loads(r.read())
+        return r.status, out if isinstance(out, dict) else {}
+    except TimeoutError:
+        return 504, {"message": "The caching proxy is taking too long to answer. Try again in a minute."}
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        log.warning("cache API: %s %s failed: %s", method, path.split("?", 1)[0], e)
+        return 503, {"message": "The caching proxy isn't running, or is still starting."}
+    finally:
+        conn.close()
+
+
+def change_cache(actor: str, action: str, body: dict) -> tuple[int, dict]:
+    """Owners only: "settings" (size, extensions) or "cleanup" (delete old files)."""
+    if action == "settings":
+        code, out = cache_api("PUT", "/v1/settings", body)
+        what = "changed cache settings: " + ", ".join(
+            f"{k}={'default' if v is None else repr(v)}" for k, v in body.items())
+    else:
+        code, out = cache_api("POST", "/v1/cleanup", body, timeout=600)
+        what = (f"deleted {out.get('files')} cached files older than {body.get('older_than_days')} days "
+                f"({out.get('bytes', 0) / 1048576:.1f} MB)")
+    if code == 200 and not out.get("dry_run"):
+        log.warning("cache: %s %s", actor, what)
+        add_event("info", "dashboard", f"{actor} {what}")
+    return code, out
 
 
 # --------------------------------------------------------------------------- #
@@ -1495,7 +1548,7 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
     # JSON POST endpoints -> allowed while the user still has to replace a temporary password?
     JSON_POSTS = {"/api/kill": False, "/api/password": True, "/api/totp/start": False,
                   "/api/totp/enable": False, "/api/totp/disable": False, "/api/users": False,
-                  "/api/settings": False}
+                  "/api/settings": False, "/api/cache/settings": False, "/api/cache/cleanup": False}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # keep dispatcher logs clean
@@ -1598,6 +1651,11 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                     return self._json(403, {"message": "Only owners can change settings."})
                 code, out = update_settings(user, body)
                 return self._json(code, out)
+            if path in ("/api/cache/settings", "/api/cache/cleanup"):
+                if u["role"] != "owner":
+                    return self._json(403, {"message": "Only owners can change the cache."})
+                code, out = change_cache(user, path.rsplit("/", 1)[1], body)
+                return self._json(code, out)
             try:
                 code, msg = force_kill_runner(dk(), arg("container"), d.pending_deletes, user)
             except Exception as e:
@@ -1643,11 +1701,15 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                 page = page.replace("{{message}}", html.escape(msg)).replace(
                     "{{message_class}}", "msg" if msg else "msg hidden")
                 return self._send(200, page.encode(), "text/html; charset=utf-8")
-            if path in ("/", "/index.html"):
+            if path in ("/", "/index.html", "/cache"):
                 if not c:
                     return self._redirect("/login")
-                return self._send(200, (WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
-            if path not in ("/api/status", "/api/users", "/api/settings"):
+                if path == "/cache" and u["must_change"]:
+                    return self._redirect("/")
+                page = "cache.html" if path == "/cache" else "index.html"
+                return self._send(200, (WEB_DIR / page).read_bytes(), "text/html; charset=utf-8")
+            cache_paths = ("/api/cache/status", "/api/cache/entries", "/api/cache/settings")
+            if path not in ("/api/status", "/api/users", "/api/settings", *cache_paths):
                 return self._send(404, b"not found", "text/plain")
             if not c:
                 return self._json(401, {"message": "sign in first"})
@@ -1662,6 +1724,9 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                 if u["role"] != "owner" or u["must_change"]:
                     return self._json(403, {"message": "Only owners can change settings."})
                 return self._json(200, runner_settings())
+            if path in cache_paths and not u["must_change"]:
+                target = "/v1/" + path.rsplit("/", 1)[1] + (f"?{query}" if query else "")
+                return self._json(*cache_api("GET", target))
             if u["must_change"]:  # nothing else until the temporary password is replaced
                 return self._json(200, dict(me, now=time.time()))
             snap = dict(d.snapshot, now=time.time(), watchdog_alive=wd.is_alive(), paused=paused(), **me)
