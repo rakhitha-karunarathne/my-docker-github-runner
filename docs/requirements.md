@@ -47,6 +47,19 @@ never be able to run code on the machine.
 | R-SET-4 | Changes need no restart. They apply only to runners started afterwards; running runners keep their limits and are never stopped by a change. |
 | R-SET-5 | Validate every change before saving; save nothing if any value is invalid. Ignore an invalid or unreadable saved value and use the default. Record each change as a security event. |
 
+### Caching proxy
+
+| ID | Requirement |
+|---|---|
+| R-CACHE-1 | Follow upstream cache headers. Never store `no-store` or `private` responses; serve a file without checking upstream only as long as the server allows. |
+| R-CACHE-2 | Use lifetimes of our own only when the server gives none: at least 90 days for Maven Central, GitHub release files and the file extensions the owner lists (one comma-separated list, empty by default). |
+| R-CACHE-3 | Limit the disk space used (128 GB by default). When full, delete the least recently used files first. |
+| R-CACHE-4 | Delete expired files every hour. |
+| R-CACHE-5 | The proxy offers a REST API: list cached files (URL, size, when downloaded, valid until, times used, last requested, KB of download saved), disk space used, view and change the maximum size and the extension list, and delete files downloaded more than X days ago. |
+| R-CACHE-6 | Only the dispatcher can reach that API; runners and the host's network can't. Jobs can't remove cached files or read the proxy's reports through the proxy. |
+| R-CACHE-7 | The dashboard has a cache management page for all of this. Every signed-in user can view it; only owners can change settings or delete files. Record each change as a security event. |
+| R-CACHE-8 | Don't show query strings of cached URLs or log them to the container's output; they can hold signed tokens. |
+
 ### Private-only protection
 
 | ID | Requirement |

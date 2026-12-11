@@ -1212,6 +1212,39 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(self.login("tom", PASSWORD + "!")[2]["Location"], "/login?e=bad")   # code needed now
         self.assertEqual(self.login("tom", PASSWORD + "!", code=D.totp_code(secret, step + 1))[2]["Location"], "/")
 
+    def test_cache_page_and_api(self):
+        bob = self.login_cookie("bob", PASSWORD)
+        self.assertEqual(self.get("/cache", cookie=None)[0], 303)
+        self.assertEqual(self.get("/api/cache/status", cookie=None)[0], 401)
+        self.assertIn(b"Cache management", self.get("/cache", cookie=bob)[1])
+        with mock.patch.object(D, "cache_api", return_value=(200, {"files": 2, "bytes": 5})) as api:
+            for path in ("status", "entries?q=a%20b&sort=size", "settings"):
+                self.assertEqual(self.get(f"/api/cache/{path}", cookie=bob)[0], 200)
+                api.assert_called_with("GET", f"/v1/{path}")
+            api.reset_mock()
+            for path in ("settings", "cleanup"):
+                self.assertEqual(self.call(bob, f"/api/cache/{path}", {"max_mb": 500})[0], 403)
+                self.assertEqual(self.post({"max_mb": 500}, path=f"/api/cache/{path}")[0], 403)  # no CSRF token
+            api.assert_not_called()
+            with mock.patch.object(D, "add_event") as event:
+                self.assertEqual(self.call(self.cookie, "/api/cache/settings", {"max_mb": 500})[0], 200)
+                api.assert_called_with("PUT", "/v1/settings", {"max_mb": 500})
+                self.assertEqual(self.call(self.cookie, "/api/cache/cleanup", {"older_than_days": 3})[0], 200)
+                self.assertEqual(api.call_args[0][:2], ("POST", "/v1/cleanup"))
+                self.assertEqual(event.call_count, 2)
+                api.return_value = (200, {"files": 2, "bytes": 5, "dry_run": True})
+                self.call(self.cookie, "/api/cache/cleanup", {"older_than_days": 3, "dry_run": True})
+                api.return_value = (400, {"message": "no"})
+                self.assertEqual(self.call(self.cookie, "/api/cache/settings", {"max_mb": 1})[0], 400)
+                self.assertEqual(event.call_count, 2)  # nothing changed, nothing recorded
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "needs Unix sockets")
+    def test_cache_api_when_the_proxy_is_off(self):
+        with mock.patch.object(D, "CACHE_API_SOCKET", self.tmp.name + "/none.sock"):
+            code, body, _ = self.get("/api/cache/status")
+        self.assertEqual(code, 503)
+        self.assertIn("isn't running", json.loads(body)["message"])
+
     def test_settings_api_is_owner_only_and_validated(self):
         code, body, _ = self.get("/api/settings")
         self.assertEqual(code, 200)

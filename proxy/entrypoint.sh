@@ -5,6 +5,8 @@ set -euo pipefail
 CA=/var/lib/ldr-proxy/ca          # private key: stays in this container's volume
 PUB=/var/lib/ldr-proxy/public     # CA certificate only: mounted read-only into runners
 SPOOL=/var/spool/squid
+STATE=/var/lib/ldr-proxy/state    # cache statistics and settings
+API=/run/ldr-cache               # the cache manager's socket, shared with the dispatcher
 
 if [ ! -s "$CA/ca.key" ] || [ ! -s "$CA/ca.crt" ]; then
   echo "creating the proxy's CA"
@@ -22,10 +24,16 @@ mv -f "$PUB/ca.crt.tmp" "$PUB/ca.crt"
 
 # Fill in the config. PROXY_NO_BUMP: extra hosts to pass through undecrypted
 # (space separated, ".example.com" for a domain and its subdomains).
-sed -e "s|__CACHE_MB__|${PROXY_CACHE_MB:-50000}|" \
-    -e "s|__MEM_MB__|${PROXY_MEMORY_CACHE_MB:-256}|" \
+sed -e "s|__MEM_MB__|${PROXY_MEMORY_CACHE_MB:-256}|" \
     -e "s|__NO_BUMP__|${PROXY_NO_BUMP:-}|" \
     /etc/squid/squid.conf.template > /etc/squid/squid.conf
+
+# Commands of the cache manager run as Squid's user, so it can signal Squid.
+manager() { setpriv --reuid=proxy --regid=proxy --init-groups python3 /usr/local/lib/ldr/cache_manager.py "$@"; }
+mkdir -p "$STATE" "$API"
+chown proxy:proxy "$STATE" "$API"
+chmod 700 "$STATE" "$API"
+manager write-config
 
 mkdir -p "$SPOOL/cache"
 chown proxy:proxy "$SPOOL" "$SPOOL/cache"
@@ -103,4 +111,6 @@ esac
 
 rm -f /run/squid.pid
 squid -N -z -f /etc/squid/squid.conf      # create cache folders if missing
+# Statistics, clean-up and the API. Caching goes on without it if it fails.
+(while true; do manager serve || true; echo "cache manager stopped; starting it again" >&2; sleep 5; done) &
 exec squid -N -d 1 -f /etc/squid/squid.conf

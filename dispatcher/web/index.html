@@ -77,9 +77,9 @@
   .empty { background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; padding: 22px; text-align: center; color: var(--muted); }
   .wrap { overflow-x: auto; }
   .who { margin-left: 14px; }
-  .signout { font: inherit; font-size: 12px; color: var(--muted); background: transparent; border: 1px solid var(--line);
+  .signout { display: inline-block; font: inherit; font-size: 12px; color: var(--muted); background: transparent; border: 1px solid var(--line);
              border-radius: 6px; padding: 1px 8px; cursor: pointer; margin-left: 4px; }
-  .signout:hover { color: var(--text); }
+  .signout:hover { color: var(--text); text-decoration: none; }
   dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text);
            padding: 22px; width: min(360px, calc(100vw - 32px)); }
   dialog::backdrop { background: rgba(0, 0, 0, .4); }
@@ -120,7 +120,7 @@
       <div class="sub">Private repos only · jobs labelled <span class="mono" id="req">local-docker</span></div>
     </div>
     <div class="sub"><span class="dot" id="dot"></span><span id="updated">connecting…</span>
-      <span class="who"><span id="user"></span> <button class="signout" id="pwOpen" type="button">change password</button> <button class="signout" id="tfaOpen" type="button">two-factor</button> <button class="signout" id="usersOpen" type="button" hidden>users</button> <button class="signout" id="settingsOpen" type="button" hidden>settings</button> <button class="pausebtn" id="pauseBtn" type="button" hidden>pause new jobs</button> <button class="signout" id="signout" type="button">sign out</button></span></div>
+      <span class="who"><span id="user"></span> <button class="signout" id="pwOpen" type="button">change password</button> <button class="signout" id="tfaOpen" type="button">two-factor</button> <a class="signout" href="/cache">cache</a> <button class="signout" id="usersOpen" type="button" hidden>users</button> <button class="signout" id="settingsOpen" type="button" hidden>settings</button> <button class="pausebtn" id="pauseBtn" type="button" hidden>pause new jobs</button> <button class="signout" id="signout" type="button">sign out</button></span></div>
   </header>
 
   <div id="alerts"></div>

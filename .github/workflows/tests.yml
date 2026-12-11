@@ -16,6 +16,9 @@ jobs:
         with:
           python-version: '3.13'
       - run: pip install -r dispatcher/requirements.txt
-      - name: Unit tests
+      - name: Dispatcher unit tests
         working-directory: dispatcher
+        run: python -m unittest discover -s tests -t . -v
+      - name: Cache manager unit tests
+        working-directory: proxy
         run: python -m unittest discover -s tests -t . -v

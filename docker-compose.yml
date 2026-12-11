@@ -14,6 +14,8 @@ services:
       # Dashboard users file and token signing key. Writable: the dispatcher seeds the default
       # owner, and users and owners change passwords, two-factor and users in the dashboard.
       - ./secrets/dashboard:/run/secrets/dashboard
+      # The caching proxy's API (a Unix socket, so no network port): cache management page.
+      - proxy-api:/run/ldr-cache
     # Dashboard: published on localhost only, and needs a sign-in.
     ports:
       - "127.0.0.1:${DASHBOARD_PORT:-8080}:${DASHBOARD_PORT:-8080}"
@@ -44,7 +46,8 @@ services:
     sysctls:
       net.ipv4.ip_forward: 1
     environment:
-      PROXY_CACHE_MB: ${PROXY_CACHE_MB:-50000}
+      PROXY_CACHE_MB: ${PROXY_CACHE_MB:-131072}
+      PROXY_CACHE_EXTENSIONS: ${PROXY_CACHE_EXTENSIONS:-}
       PROXY_MEMORY_CACHE_MB: ${PROXY_MEMORY_CACHE_MB:-256}
       PROXY_NO_BUMP: ${PROXY_NO_BUMP:-}
       PROXY_GATEWAY: ${PROXY_GATEWAY:-true}
@@ -52,6 +55,8 @@ services:
       - proxy-cache:/var/spool/squid
       - proxy-ca:/var/lib/ldr-proxy/ca          # CA private key: never leaves this container
       - proxy-cert:/var/lib/ldr-proxy/public    # CA certificate: mounted read-only into runners
+      - proxy-state:/var/lib/ldr-proxy/state    # cache statistics and settings
+      - proxy-api:/run/ldr-cache                # API socket: only the dispatcher mounts it too
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
@@ -90,5 +95,9 @@ volumes:
     name: ${RUNNER_NAME_PREFIX:-ldr}-proxy-ca
   proxy-cert:
     name: ${RUNNER_NAME_PREFIX:-ldr}-proxy-cert
+  proxy-state:
+    name: ${RUNNER_NAME_PREFIX:-ldr}-proxy-state
+  proxy-api:
+    name: ${RUNNER_NAME_PREFIX:-ldr}-proxy-api
   registry-cache:
     name: ${RUNNER_NAME_PREFIX:-ldr}-registry-cache
