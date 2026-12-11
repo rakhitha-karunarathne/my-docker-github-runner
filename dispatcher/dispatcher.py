@@ -334,12 +334,15 @@ def cache_volume(full: str, vol: str, slot: int) -> str:
 
 def cache_proxy(dk: docker.DockerClient) -> dict | None:
     """The running caching proxy on the default bridge, or None:
-    {"url": "http://<ip>:3128", "ip": ..., "image": <image id>, "gateway": bool}."""
+    {"url": "http://<ip>:3128", "ip": ..., "image": <image name>, "gateway": bool}."""
     try:
         c = dk.containers.get(CACHE_PROXY_CONTAINER)
         if c.status != "running":
             return None
         ip = c.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
+        # By name, not c.image: after a rebuild the image this container was started
+        # from is gone, and looking it up fails until the proxy is recreated.
+        image = c.attrs["Config"]["Image"]
     except Exception as e:
         log.debug("caching proxy %s: %s", CACHE_PROXY_CONTAINER, e)
         return None
@@ -352,7 +355,7 @@ def cache_proxy(dk: docker.DockerClient) -> dict | None:
         except Exception as e:
             log.debug("caching proxy gateway check: %s", e)
     return {"url": f"http://{ip}:{CACHE_PROXY_PORT}", "ip": ip,
-            "image": c.image.id, "gateway": gateway}
+            "image": image, "gateway": gateway}
 
 
 def route_via_gateway(dk: docker.DockerClient, runner, proxy: dict) -> bool:

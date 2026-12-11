@@ -290,9 +290,13 @@ class Spawn(unittest.TestCase):
         self.assertNotIn(D.L_CACHE_SLOT, kwargs["labels"])
 
     def _proxy(self, status="running", ip="172.17.0.9", gateway=True):
-        c = mock.Mock(status=status)
-        c.attrs = {"NetworkSettings": {"Networks": {"bridge": {"IPAddress": ip}}}}
-        c.image.id = "sha256:proxy"
+        class Container(mock.Mock):
+            @property
+            def image(self):  # the proxy's image was rebuilt, so the one it runs is gone
+                raise RuntimeError("No such image")
+        c = Container(status=status)
+        c.attrs = {"NetworkSettings": {"Networks": {"bridge": {"IPAddress": ip}}},
+                   "Image": "sha256:gone", "Config": {"Image": "gh-runner-proxy:latest"}}
         c.exec_run.return_value = mock.Mock(exit_code=0 if gateway else 1)
         return c
 
@@ -320,7 +324,7 @@ class Spawn(unittest.TestCase):
                          {"bind": "/etc/ldr-proxy", "mode": "ro"})
         # route set by a helper in the runner's network; the runner gets no NET_ADMIN
         self.assertNotIn("cap_add", first.kwargs)
-        self.assertEqual(helper.args, ("sha256:proxy",))
+        self.assertEqual(helper.args, ("gh-runner-proxy:latest",))  # also works after a rebuild
         self.assertEqual(helper.kwargs["entrypoint"],
                          ["ip", "route", "replace", "default", "via", "172.17.0.9"])
         self.assertEqual(helper.kwargs["network_mode"], "container:runner-id")
