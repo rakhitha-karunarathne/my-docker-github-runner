@@ -411,7 +411,10 @@ container, and the runner waits for that before taking the job. In the proxy:
 - TCP ports 80 and 443 are redirected into Squid, with the same caching rules.
   There Squid ignores the client's own `Cache-Control`, because Maven asks for
   `no-store` on every request;
-- everything else (DNS, ssh, databases, ...) is forwarded unchanged, except
+- DNS lookups (port 53) are answered by a small DNS cache in the proxy, which
+  Squid uses too. GitHub gives each lookup a different address, and Squid refuses
+  an HTTPS connection to an address it didn't get for that host itself;
+- everything else (ssh, databases, ...) is forwarded unchanged, except
   HTTP/3 (UDP 443), which is refused so that clients fall back to TCP;
 - connections to the gateway address itself are passed on to the Docker host, so
   jobs that look for published ports there still find them.

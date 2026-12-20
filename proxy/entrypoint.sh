@@ -54,7 +54,8 @@ chown proxy:proxy /proc/self/fd/1 /proc/self/fd/2 2>/dev/null || true
 # The dispatcher makes this container the runners' default gateway, so every
 # connection a job makes passes through here, also from tools that ignore the
 # proxy variables. Web traffic (TCP 80/443) is redirected into Squid's intercept
-# ports; everything else (DNS, ssh, databases, ...) is forwarded as it is. Needs
+# ports and DNS (port 53) into dnsmasq, which Squid asks too (see squid.conf);
+# everything else (ssh, databases, ...) is forwarded as it is. Needs
 # NET_ADMIN and net.ipv4.ip_forward=1 (see docker-compose.yml). /run/ldr-gateway
 # tells the dispatcher it's ready; without it runners keep their normal route.
 # PROXY_GATEWAY=false turns it off.
@@ -89,6 +90,9 @@ setup_gateway() {
   # Web traffic passing through goes into Squid.
   r -t nat -A LDR_PRE -i "$dev" -p tcp --dport 80 -j REDIRECT --to-ports 3129
   r -t nat -A LDR_PRE -i "$dev" -p tcp --dport 443 -j REDIRECT --to-ports 3130
+  # DNS goes to the cache Squid uses, so that both get the same addresses.
+  r -t nat -A LDR_PRE -i "$dev" -p udp --dport 53 -j REDIRECT --to-ports 53
+  r -t nat -A LDR_PRE -i "$dev" -p tcp --dport 53 -j REDIRECT --to-ports 53
   # Everything else is forwarded under this container's address, so replies come
   # back through here rather than straight to the runner.
   chain nat LDR_POST POSTROUTING
@@ -100,8 +104,17 @@ setup_gateway() {
   # to use the next hop directly (ICMP redirect), which would route around us.
   chain filter LDR_OUT OUTPUT
   r -A LDR_OUT -p icmp --icmp-type redirect -j DROP
-  echo "gateway: on ($ipt, $dev); TCP 80/443 into Squid, the rest forwarded"
+  echo "gateway: on ($ipt, $dev); TCP 80/443 into Squid, DNS into dnsmasq, the rest forwarded"
 }
+
+# The DNS cache. It asks the server Docker gave this container. Addresses are kept
+# for at least 5 minutes: each change is a moment in which a job may still use the
+# old one.
+(while true; do
+   dnsmasq --keep-in-foreground --conf-file=/dev/null --no-hosts --cache-size=10000 \
+           --min-cache-ttl=300 --dns-forward-max=1000 || true
+   echo "dnsmasq stopped; starting it again" >&2; sleep 1
+ done) &
 
 case "${PROXY_GATEWAY:-true}" in
   0|false|no|off) echo "gateway: off (PROXY_GATEWAY)" ;;

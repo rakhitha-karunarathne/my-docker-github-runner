@@ -7,7 +7,7 @@ FROM ubuntu:24.04
 RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        squid-openssl openssl ca-certificates iptables iproute2 python3-minimal libpython3-stdlib; \
+        squid-openssl openssl ca-certificates iptables iproute2 dnsmasq-base python3-minimal libpython3-stdlib; \
     rm -rf /var/lib/apt/lists/*
 
 COPY squid.conf /etc/squid/squid.conf.template
