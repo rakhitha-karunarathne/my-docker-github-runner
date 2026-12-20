@@ -148,8 +148,9 @@ sequenceDiagram
   After starting it, the dispatcher runs a short-lived helper (the proxy's image,
   `NET_ADMIN`, in the runner's network) that makes the proxy the default route.
   The entrypoint waits up to 30 s for that route. The proxy redirects TCP 80/443
-  into Squid's intercept ports (3129/3130) and forwards the rest. If setting the
-  route fails, the runner keeps Docker's normal route.
+  into Squid's intercept ports (3129/3130) and DNS into its own cache (dnsmasq,
+  which Squid uses too), and forwards the rest. If setting the route fails, the
+  runner keeps Docker's normal route.
 - **Reap** (each cycle): it removes exited, dead and stuck "created" containers
   and deletes their registrations. It removes runners still idle after
   `IDLE_TIMEOUT_SECONDS`, and processes `pending_deletes` (R-RUN-7).
@@ -424,7 +425,7 @@ every push to `main` and every pull request.
 | Upstream cache headers are always followed; our own lifetimes only fill gaps | Nothing is kept longer than its server allows, and private responses aren't shared | Files with short lifetimes (Google Maven: 24 h) are downloaded again, because expired ones are deleted hourly |
 | A cache manager beside Squid, reading Squid's files and log | Squid stays a standard build; if the manager fails, caching goes on. (Squid's own object report never finishes in 6.14.) | Usage counts only what the log shows; changing a setting reloads Squid, which refuses new connections for about half a second |
 | Cache API on a Unix socket | Runners share the proxy's network, so any port would be reachable from jobs | Only containers on the same Docker host can use it |
-| The proxy is also the runners' default gateway | Tools that ignore proxy variables (Maven) are cached without per-tool setup | Running jobs lose their network if the proxy stops; the proxy needs `NET_ADMIN`; responses aren't cached when a CDN gives the runner and Squid different addresses |
+| The proxy is also the runners' default gateway | Tools that ignore proxy variables (Maven) are cached without per-tool setup | Running jobs lose their network if the proxy stops; the proxy needs `NET_ADMIN`; Squid refuses HTTPS connections to an address it didn't get for that host, so jobs and Squid share one DNS cache (dnsmasq in the proxy) |
 | Docker Hub pull-through mirror | Image pulls by the host's Docker, which the proxy can't see, are cached too | Needs `registry-mirrors` in Docker's engine settings; Docker Hub images only |
 | Host Docker socket | Jobs can build and run images with no nested Docker | Root-equivalent on the VM; limited to private repos |
 | Single Python file, stdlib HTTP server | Small, easy to audit, few dependencies | Not built for many dashboard users or high load |
