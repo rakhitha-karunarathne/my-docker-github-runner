@@ -139,6 +139,6 @@ never be able to run code on the machine.
 - **Containers a job starts itself** (`docker run -d`, compose) aren't killed by force kill or the watchdog.
 - **Job-level `container:` / `services:`** may not work with the host-socket approach.
 - **Signing out** removes the token only in that browser. A copied token stays valid until it expires. Deleting `jwt.key` and restarting ends everyone's sign-ins.
-- **Single instance only:** sign-in lockout and TOTP replay counters are in memory, and the users file is local.
+- **Single instance only:** sign-in lockout and TOTP replay counters are in memory, and the users file is local. [multi-machine-plan.md](multi-machine-plan.md) is a plan for running on several machines; it isn't built.
 - **TOTP setup** shows a setup key and an `otpauth://` link, not a QR code.
 - **Plain HTTP:** the dashboard serves only HTTP. For remote access, put an HTTPS proxy in front.
