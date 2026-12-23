@@ -40,6 +40,9 @@ agent on the **Dell**, both Windows with Docker Desktop.
 - **Pause** (dashboard header) stops new jobs on every host. **Drain** stops new jobs on
   one other host: its running jobs finish.
 - **Memory and CPUs per runner** (dashboard settings) apply to runners on every host.
+- **Each host's download cache** is on the dashboard's cache page: pick the host at the
+  top, or click the caching proxy's "on" in the Docker hosts table. A page for another
+  host takes a few seconds, because its agent answers at its next sync.
 
 ## 1. The dispatcher's machine (laptop)
 

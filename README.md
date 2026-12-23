@@ -374,7 +374,8 @@ GitHub release files are cached without their per-request signature. Expired fil
 are deleted every hour. When the cache reaches its maximum size, the files that
 haven't been used for longest are deleted first.
 
-**Cache management.** The dashboard's **cache** page shows the disk space used, how
+**Cache management.** The dashboard's **cache** page (with a Docker host picker when
+there are [other hosts](docs/multi-machine-setup.md)) shows the disk space used, how
 much download was saved, and every cached file with its size, when it was
 downloaded, how long it is valid, how often and when it was last used. Owners can
 also change there:

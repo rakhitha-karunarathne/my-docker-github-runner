@@ -70,6 +70,9 @@
   .msg { font-size: 13px; margin-top: 12px; }
   .msg.err { color: var(--red); }
   .msg.ok { color: var(--green); }
+  .hostpick { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; }
+  .hostpick select { font: inherit; padding: 5px 8px; color: var(--text); background: var(--panel);
+                     border: 1px solid var(--line); border-radius: 8px; }
 </style>
 </head>
 <body>
@@ -77,7 +80,10 @@
   <header>
     <div>
       <h1>Cache management</h1>
-      <div class="sub">Downloads kept by the caching proxy and shared by all runners</div>
+      <div class="sub" id="whose">Downloads kept by the caching proxy and shared by all runners</div>
+      <label class="hostpick" id="hostPick" hidden>Docker host
+        <select id="host" aria-label="Docker host whose cache is shown"></select>
+        <span class="sub" id="asking"></span></label>
     </div>
     <div class="sub"><a href="/">← Local runners</a></div>
   </header>
@@ -133,6 +139,10 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const view = { q: "", sort: "last_requested", order: "desc", offset: 0 };
 let csrf = "", shown = {};
+// The host whose cache is shown: "" is the dispatcher's own machine.
+let host = new URLSearchParams(location.search).get("host") || "", localHost = "";
+const remote = () => host && host !== localHost;
+const onHost = path => remote() ? path + (path.includes("?") ? "&" : "?") + "host=" + encodeURIComponent(host) : path;
 
 function size(b) {
   const units = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
@@ -152,8 +162,12 @@ const validity = t => t <= Date.now() / 1000
 const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? "" : "s"}`;
 function say(id, text, kind) { $(id).textContent = text || ""; $(id).className = "msg " + (kind || ""); }
 
-// Returns [ok, body]. A body makes it a POST.
+// Returns [ok, body]. A body makes it a POST. Cache calls go to the chosen host.
+let waiting = 0;
 async function api(path, body) {
+  if (path.startsWith("/api/cache/")) path = onHost(path);
+  const slow = remote() && path.startsWith("/api/cache/");
+  if (slow && !waiting++) $("asking").textContent = `asking ${host}…`;
   try {
     const r = await fetch(path, body === undefined ? { cache: "no-store" } : {
       method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(body) });
@@ -161,6 +175,7 @@ async function api(path, body) {
     const j = await r.json().catch(() => ({}));
     return [r.ok, r.ok ? j : { message: j.message || `Failed (${r.status}).` }];
   } catch (e) { return [false, { message: "Can't reach the dispatcher." }]; }
+  finally { if (slow && !--waiting) $("asking").textContent = ""; }
 }
 
 async function loadStatus() {
@@ -268,9 +283,41 @@ $("files").addEventListener("click", ev => {
   view.offset = 0; loadFiles();
 });
 
+function showHosts(hosts) {
+  const local = hosts.find(h => h.local);
+  localHost = local ? local.id : "";
+  if (!hosts.some(h => h.id === host)) host = "";
+  if (hosts.length < 2) return;
+  $("host").innerHTML = hosts.map(h => `<option value="${esc(h.id)}">${esc(h.id)}${h.local ? " (this machine)"
+    : h.online ? "" : " (offline)"}</option>`).join("");
+  $("host").value = host || localHost;
+  $("hostPick").hidden = false;
+}
+function showWhose() {
+  const name = host || localHost;
+  $("whose").textContent = `Downloads kept by the caching proxy${name ? " on " + name : ""} and shared by the runners there`;
+  document.title = `Cache management${name ? " – " + name : ""}`;
+}
+$("host").addEventListener("change", () => {
+  host = $("host").value === localHost ? "" : $("host").value;
+  history.replaceState(null, "", host ? `/cache?host=${encodeURIComponent(host)}` : "/cache");
+  showWhose(); view.offset = 0; say("settingsMsg", ""); say("cleanMsg", "");
+  // Don't leave the previous host's numbers on screen while the new one answers.
+  $("tiles").innerHTML = ""; $("alert").innerHTML = ""; $("range").textContent = "";
+  $("files").innerHTML = `<div class="empty">Loading…</div>`;
+  $("maxGb").value = $("exts").value = ""; $("infoMax").textContent = ""; shown = {};
+  loadStatus(); loadFiles();
+  if (!$("controls").hidden) loadSettings();
+});
+
 (async () => {
   const [ok, me] = await api("/api/status");
-  if (ok) { csrf = me.csrf; if (me.role === "owner") { $("controls").hidden = false; loadSettings(); } }
+  if (ok) {
+    csrf = me.csrf;
+    showHosts(me.hosts || []);
+    if (me.role === "owner") { $("controls").hidden = false; loadSettings(); }
+  }
+  showWhose();
   loadStatus(); loadFiles();
   setInterval(() => { if (!document.hidden) { loadStatus(); loadFiles(); } }, 30000);
 })();

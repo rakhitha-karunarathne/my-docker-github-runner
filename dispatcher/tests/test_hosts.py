@@ -446,6 +446,144 @@ class AgentStep(unittest.TestCase):
         self.assertEqual(s.results, [{"name": "ldr-r-x", "ok": True}])
 
 
+# --------------------------------------------------------------------------- cache page per host
+class CacheRelay(TempAgents):
+    """The dispatcher's side: a dashboard cache call for another host goes through its agent."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure(dell=2)
+        self.agents.sync("dell", {"containers": []})          # online
+
+    def ask(self, *args, **kw):
+        """Run cache_request in a thread; returns (thread, result list)."""
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.agents.cache_request("dell", *args, **kw)))
+        t.start()
+        for _ in range(100):                                   # until its command is queued
+            if self.agents.hosts["dell"].commands:
+                break
+            time.sleep(0.01)
+        return t, out
+
+    def test_unknown_or_offline_host(self):
+        self.assertEqual(self.agents.cache_request("nuc", "GET", "/v1/status")[0], 400)
+        self.configure(dell=2, nuc=1)
+        code, out = self.agents.cache_request("nuc", "GET", "/v1/status")   # never connected
+        self.assertEqual(code, 503)
+        self.assertIn("offline", out["message"])
+
+    def test_call_is_sent_to_the_agent_and_answered_from_its_report(self):
+        t, out = self.ask("GET", "/v1/entries?q=a", None)
+        cmds = self.agents.sync("dell", {"containers": []})["commands"]
+        self.assertEqual(len(cmds), 1)
+        cmd = cmds[0]
+        self.assertEqual((cmd["op"], cmd["method"], cmd["path"], cmd["body"]), ("cache", "GET", "/v1/entries?q=a", None))
+        self.assertEqual(self.agents.sync("dell", {"containers": []})["commands"], [])   # sent once
+        self.agents.sync("dell", {"containers": [], "cache_results": [{"id": "other", "status": 200, "body": {}}]})
+        self.assertTrue(t.is_alive())                          # an unknown id doesn't answer it
+        self.agents.sync("dell", {"containers": [], "cache_results": [
+            {"id": cmd["id"], "status": 200, "body": {"files": 3}}]})
+        t.join(5)
+        self.assertEqual(out, [(200, {"files": 3})])
+        self.assertEqual(self.agents.hosts["dell"].cache_waiting, {})
+
+    def test_unreadable_answer_is_a_502(self):
+        t, out = self.ask("GET", "/v1/status")
+        cid = self.agents.sync("dell", {"containers": []})["commands"][0]["id"]
+        self.agents.sync("dell", {"containers": [], "cache_results": [{"id": cid, "status": "ok", "body": []}]})
+        t.join(5)
+        self.assertEqual(out[0][0], 502)
+
+    def test_no_answer_in_time_is_a_504_and_the_call_is_dropped(self):
+        code, out = self.agents.cache_request("dell", "GET", "/v1/status", timeout=0.05)
+        self.assertEqual(code, 504)
+        h = self.agents.hosts["dell"]
+        self.assertEqual((h.commands, h.cache_waiting), ([], {}))   # not sent later either
+
+    def test_too_many_waiting_calls_are_refused(self):
+        with mock.patch.object(D, "CACHE_RELAY_MAX_WAITING", 1):
+            t, out = self.ask("GET", "/v1/status")
+            code, msg = self.agents.cache_request("dell", "GET", "/v1/status")
+            self.assertEqual(code, 429)
+            cid = self.agents.sync("dell", {"containers": []})["commands"][0]["id"]
+            self.agents.sync("dell", {"containers": [], "cache_results": [{"id": cid, "status": 200, "body": {}}]})
+            t.join(5)
+        self.assertEqual(out, [(200, {})])
+
+    def test_cleanup_waits_longer(self):
+        with mock.patch.object(threading.Event, "wait", return_value=False) as wait:
+            self.agents.cache_request("dell", "POST", "/v1/cleanup", {"older_than_days": 3})
+            self.assertEqual(wait.call_args[0][0], D.CACHE_RELAY_CLEANUP_SECONDS)
+            self.agents.cache_request("dell", "GET", "/v1/status")
+            self.assertEqual(wait.call_args[0][0], D.CACHE_RELAY_SECONDS)
+
+    def test_change_cache_on_another_host_is_logged_with_its_name(self):
+        with mock.patch.object(self.agents, "cache_request", return_value=(200, {"files": 2, "bytes": 0})) as req, \
+             mock.patch.object(D, "add_event") as event:
+            self.assertEqual(D.change_cache("admin", "cleanup", {"older_than_days": 3}, "dell", self.agents)[0], 200)
+        req.assert_called_once_with("dell", "POST", "/v1/cleanup", {"older_than_days": 3})
+        self.assertIn("on dell", event.call_args[0][2])
+
+    def test_this_machine_uses_its_own_socket(self):
+        with mock.patch.object(D, "cache_api", return_value=(200, {})) as api:
+            for host in ("", D.HOST_NAME):
+                self.assertEqual(D.host_cache_api(self.agents, host, "GET", "/v1/status"), (200, {}))
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(D.host_cache_api(self.agents, "Not A Host!", "GET", "/v1/status")[0], 400)
+
+
+class AgentCacheCalls(unittest.TestCase):
+    """The agent's side: allow-listed calls to its own proxy, answered in a worker thread."""
+
+    def test_allowed_calls_reach_the_proxy(self):
+        call = mock.Mock(return_value=(200, {"ok": 1}))
+        for method, path, body, timeout in (("GET", "/v1/status", None, 12),
+                                            ("GET", "/v1/entries?q=a%20b&limit=50", None, 12),
+                                            ("GET", "/v1/settings", None, 12),
+                                            ("PUT", "/v1/settings", {"max_mb": 5}, 12),
+                                            ("POST", "/v1/cleanup", {"older_than_days": 1}, 600)):
+            out = D.agent_cache_call({"id": "a1", "method": method, "path": path, "body": body}, call)
+            self.assertEqual(out, {"id": "a1", "status": 200, "body": {"ok": 1}})
+            call.assert_called_with(method, path, body, timeout)
+
+    def test_other_calls_are_refused(self):
+        call = mock.Mock(return_value=(200, {}))
+        for method, path, body in (("DELETE", "/v1/settings", None), ("GET", "/v1/other", None),
+                                   ("GET", "/v1/status?x=1", None), ("GET", "/v1/entries?q=a b", None),
+                                   ("PUT", "/v1/settings", ["x"]), ("GET", 5, None), ("GET", "/" + "a" * 3000, None)):
+            out = D.agent_cache_call({"id": "a1", "method": method, "path": path, "body": body}, call)
+            self.assertEqual(out["status"], 403, (method, path))
+        call.assert_not_called()
+
+    def test_failures_and_big_answers(self):
+        cmd = {"id": "a1", "method": "GET", "path": "/v1/entries"}
+        self.assertEqual(D.agent_cache_call(cmd, mock.Mock(side_effect=OSError("no")))["status"], 503)
+        big = {"entries": ["x" * 1000] * 2000}
+        self.assertEqual(D.agent_cache_call(cmd, mock.Mock(return_value=(200, big)))["status"], 502)
+
+    def test_worker_answers_and_wakes_the_sync_loop(self):
+        s = D.AgentState()
+        s.cache_call = mock.Mock(return_value=(200, {"files": 1}))
+        D.run_agent_command(None, 0, {"op": "cache", "id": "c1", "method": "GET", "path": "/v1/status"}, s)
+        self.assertTrue(s.wake.wait(5))
+        self.assertEqual(s.take_cache_results(), [{"id": "c1", "status": 200, "body": {"files": 1}}])
+        self.assertEqual(s.take_cache_results(), [])
+
+    def test_answers_go_with_the_next_sync_and_are_kept_if_it_fails(self):
+        s = D.AgentState()
+        s.cache_results = [{"id": "c1", "status": 200, "body": {}}]
+        with mock.patch.object(D, "kill_container"):
+            D.agent_step(agent_dk([]), 0, mock.Mock(side_effect=OSError("down")), s)
+            self.assertEqual(s.cache_results, [{"id": "c1", "status": 200, "body": {}}])
+            sent = []
+            ok = {"commands": [], "confirmed": {}, "revoked": []}
+            with mock.patch.object(D, "AGENT_HEARTBEAT_FILE", Path(tempfile.gettempdir()) / "ldr-test-heartbeat"):
+                D.agent_step(agent_dk([]), 0, lambda r: sent.append(r) or ok, s)
+        self.assertEqual(sent[0]["cache_results"], [{"id": "c1", "status": 200, "body": {}}])
+        self.assertEqual(s.cache_results, [])
+
+
 # --------------------------------------------------------------------------- HTTPS connection
 @unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
 class Connection(TempAgents):

@@ -428,7 +428,6 @@ Differences from the plan, and what is not built:
   there itself, as before. Its limit is the `max_runners` setting.
 - Memory and CPUs per runner stay one setting for all hosts; only the runner limit is
   per host. There is no total limit across hosts, and no preference by job label.
-- The cache page shows only the dispatcher's machine.
 - Users and settings are not behind a storage interface yet (needed only for B).
 
 To check before phase 5:
