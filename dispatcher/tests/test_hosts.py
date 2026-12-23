@@ -466,9 +466,16 @@ class Connection(TempAgents):
 
     def test_sync_with_key_and_pinned_certificate(self):
         self.agents.queue_start("dell", self.start_cmd())
-        out = D.agent_sync(self.url, "dell", KEY, self.pin, {"containers": [], "image": True})
+        out = D.agent_sync(self.url, "dell", KEY, self.pin, {"version": D.AGENT_PROTOCOL, "containers": [],
+                                                             "image": True})
         self.assertEqual(out["commands"][0]["jit"], "JIT")
         self.assertTrue(self.agents.views()[0]["online"])
+
+    def test_other_version_refused_with_a_clear_message(self):
+        for version in (None, D.AGENT_PROTOCOL + 1):
+            with self.assertRaisesRegex(RuntimeError, "409: .*update both"):
+                D.agent_sync(self.url, "dell", KEY, self.pin, {"version": version})
+        self.assertFalse(self.agents.views()[0]["online"])
 
     def test_wrong_key_or_host_refused(self):
         for host, key in [("dell", "wrong"), ("other", KEY), ("Bad Id", KEY)]:

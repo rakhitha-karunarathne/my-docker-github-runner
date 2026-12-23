@@ -429,7 +429,6 @@ Differences from the plan, and what is not built:
 - Memory and CPUs per runner stay one setting for all hosts; only the runner limit is
   per host. There is no total limit across hosts, and no preference by job label.
 - The cache page shows only the dispatcher's machine.
-- The dispatcher doesn't refuse agents of another version yet: update all hosts together.
 - Users and settings are not behind a storage interface yet (needed only for B).
 
 To check before phase 5:

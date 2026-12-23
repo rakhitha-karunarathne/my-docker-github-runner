@@ -708,6 +708,9 @@ def change_cache(actor: str, action: str, body: dict) -> tuple[int, dict]:
 # not confirmed private for WATCHDOG_FAIL_CLOSED_SECONDS, e.g. if the dispatcher is gone.
 AGENTS_LOCK = threading.Lock()   # serializes writes to AGENTS_FILE in this process
 AGENT_SYNC_PATH = "/agent/v1/sync"
+# Version of what agent and dispatcher send each other. A dispatcher refuses agents of
+# another version, with a message saying to update both.
+AGENT_PROTOCOL = 1
 AGENT_MAX_BODY = 2 * 1024 * 1024
 AGENT_HEARTBEAT_FILE = Path(os.environ.get("AGENT_HEARTBEAT_FILE", "/tmp/ldr-agent-ok"))
 
@@ -1067,6 +1070,12 @@ def serve_agents(d: "Dispatcher", port: int | None = None, tls_dir: Path | None 
                 body = None
             if not isinstance(body, dict):
                 return self._json(400, {"message": "bad body"})
+            if body.get("version") != AGENT_PROTOCOL:
+                log.warning("agents: refused host %s: it speaks version %r, this dispatcher %d; "
+                            "update both to the same version", hid, body.get("version"), AGENT_PROTOCOL)
+                return self._json(409, {"message": f"this dispatcher speaks agent version {AGENT_PROTOCOL}, "
+                                                   f"the agent {body.get('version')!r}: update both to the "
+                                                   f"same version of the repository"})
             self._json(200, agents.sync(hid, body))
 
     srv = _QuietServer(("0.0.0.0", port or AGENT_PORT), Handler)
@@ -1108,7 +1117,11 @@ def agent_sync(url: str, host: str, key: str, pin: str, report: dict, timeout: f
         r = conn.getresponse()
         raw = r.read(4 * 1024 * 1024)
         if r.status != 200:
-            raise RuntimeError(f"the dispatcher answered HTTP {r.status}")
+            try:
+                why = str(json.loads(raw).get("message") or "")[:300]
+            except (ValueError, AttributeError):
+                why = ""
+            raise RuntimeError(f"the dispatcher answered HTTP {r.status}" + (f": {why}" if why else ""))
         out = json.loads(raw)
         if not isinstance(out, dict):
             raise ValueError("unexpected answer")
@@ -1203,7 +1216,7 @@ def agent_step(dk, sock_gid: int, sync, state: AgentState) -> bool:
     except Exception:
         image = False
     proxy = cache_proxy(dk) if CACHE_PROXY else None
-    report = {"version": 1, "containers": [container_view(c) for c in containers],
+    report = {"version": AGENT_PROTOCOL, "containers": [container_view(c) for c in containers],
               "cache_volumes": sorted(cache_volume_names(dk))[:5000], "image": image,
               "proxy": proxy is not None, "gateway": bool(proxy and proxy["gateway"]),
               "results": state.results, "removed": state.removed}

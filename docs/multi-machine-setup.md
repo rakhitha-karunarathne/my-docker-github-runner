@@ -131,7 +131,8 @@ to its Docker Engine settings, as on the laptop (see the README).
   runners on the Dell keep going; they are stopped only if the dispatcher stays away
   longer than 300 s.
 
-Update both to the same version of this repository.
+Update both to the same version of this repository. A dispatcher refuses an agent that
+speaks another version: the agent's log then says to update both.
 
 ## 4. Backup and moving the dispatcher
 
@@ -165,6 +166,7 @@ keys and certificate. Never run two dispatchers for the same repos.
   - `can't reach the dispatcher`: check the name in `DISPATCHER_URL`, the laptop's
     firewall rule, and that `AGENT_PORT=8443` is set on the laptop.
   - `HTTP 401`: the key or `HOST_NAME` doesn't match `add-host`.
+  - `HTTP 409`: the agent and the dispatcher are different versions; update both.
   - `certificate is not the one in AGENT_CERT_FILE`: copy the laptop's
     `agent-tls.crt` again.
 - **Can the Dell's containers resolve the laptop's name?**
