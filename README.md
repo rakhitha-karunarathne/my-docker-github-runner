@@ -15,6 +15,7 @@ dispatcher (always on)                       gh-runner (one per job, short-lived
 ```
 
 Design docs: [requirements](docs/requirements.md) and [architecture](docs/architecture.md).
+Planned, not built: [one dispatcher with agents on several machines](docs/multi-machine-plan.md).
 
 ## 1. Create the access tokens (one per owner)
 
