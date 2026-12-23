@@ -1270,6 +1270,23 @@ class Dashboard(unittest.TestCase):
                 self.assertEqual(self.call(self.cookie, "/api/cache/settings", {"max_mb": 1})[0], 400)
                 self.assertEqual(event.call_count, 2)  # nothing changed, nothing recorded
 
+    def test_cache_api_for_another_host_goes_through_its_agent(self):
+        bob = self.login_cookie("bob", PASSWORD)
+        with mock.patch.object(self.fake.agents, "cache_request", return_value=(200, {"files": 1})) as req, \
+             mock.patch.object(D, "cache_api", return_value=(200, {"files": 9})) as local:
+            code, body, _ = self.get("/api/cache/entries?q=a%20b&host=dell&sort=size", cookie=bob)
+            self.assertEqual((code, json.loads(body)), (200, {"files": 1}))
+            req.assert_called_with("dell", "GET", "/v1/entries?q=a%20b&sort=size", None)
+            self.assertEqual(self.get(f"/api/cache/status?host={D.HOST_NAME}", cookie=bob)[0], 200)
+            local.assert_called_with("GET", "/v1/status")                  # this machine: its own socket
+            self.assertEqual(self.get("/api/cache/status?host=Not%20OK", cookie=bob)[0], 400)
+            self.assertEqual(self.call(bob, "/api/cache/settings?host=dell", {"max_mb": 5})[0], 403)
+            with mock.patch.object(D, "add_event"):
+                self.assertEqual(self.call(self.cookie, "/api/cache/settings?host=dell", {"max_mb": 5})[0], 200)
+            req.assert_called_with("dell", "PUT", "/v1/settings", {"max_mb": 5})
+        code, body, _ = self.get("/api/cache/status?host=nuc")             # not configured
+        self.assertEqual(code, 400)
+
     @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "needs Unix sockets")
     def test_cache_api_when_the_proxy_is_off(self):
         with mock.patch.object(D, "CACHE_API_SOCKET", self.tmp.name + "/none.sock"):

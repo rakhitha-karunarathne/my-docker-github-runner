@@ -38,7 +38,7 @@ from datetime import datetime
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote_plus, urlsplit
 
 import docker
 import requests
@@ -681,16 +681,29 @@ def cache_api(method: str, path: str, body: dict | None = None, timeout: float =
         conn.close()
 
 
-def change_cache(actor: str, action: str, body: dict) -> tuple[int, dict]:
-    """Owners only: "settings" (size, extensions) or "cleanup" (delete old files)."""
+def host_cache_api(agents: "Agents | None", host: str, method: str, path: str, *args, **kw) -> tuple[int, dict]:
+    """The cache API of `host`: this machine's own (host "" or HOST_NAME), called as
+    cache_api(method, path, *args, **kw), or another host's through its agent."""
+    if not host or host == HOST_NAME:
+        return cache_api(method, path, *args, **kw)
+    if not HOST_ID_RE.fullmatch(host) or agents is None:
+        return 400, {"message": f"Unknown host {host[:40]!r}."}
+    return agents.cache_request(host, method, path, args[0] if args else kw.get("body"))
+
+
+def change_cache(actor: str, action: str, body: dict, host: str = "",
+                 agents: "Agents | None" = None) -> tuple[int, dict]:
+    """Owners only: "settings" (size, extensions) or "cleanup" (delete old files), on
+    this machine's cache or another host's."""
+    on = f" on {host}" if host and host != HOST_NAME else ""
     if action == "settings":
-        code, out = cache_api("PUT", "/v1/settings", body)
-        what = "changed cache settings: " + ", ".join(
+        code, out = host_cache_api(agents, host, "PUT", "/v1/settings", body)
+        what = f"changed cache settings{on}: " + ", ".join(
             f"{k}={'default' if v is None else repr(v)}" for k, v in body.items())
     else:
-        code, out = cache_api("POST", "/v1/cleanup", body, timeout=600)
-        what = (f"deleted {out.get('files')} cached files older than {body.get('older_than_days')} days "
-                f"({out.get('bytes', 0) / 1048576:.1f} MB)")
+        code, out = host_cache_api(agents, host, "POST", "/v1/cleanup", body, timeout=600)
+        what = (f"deleted {out.get('files')} cached files older than {body.get('older_than_days')} days{on} "
+                f"({(out.get('bytes') or 0) / 1048576:.1f} MB)")
     if code == 200 and not out.get("dry_run"):
         log.warning("cache: %s %s", actor, what)
         add_event("info", "dashboard", f"{actor} {what}")
@@ -710,8 +723,17 @@ AGENTS_LOCK = threading.Lock()   # serializes writes to AGENTS_FILE in this proc
 AGENT_SYNC_PATH = "/agent/v1/sync"
 # Version of what agent and dispatcher send each other. A dispatcher refuses agents of
 # another version, with a message saying to update both.
-AGENT_PROTOCOL = 1
+AGENT_PROTOCOL = 2
 AGENT_MAX_BODY = 2 * 1024 * 1024
+# The cache page for another host: the dispatcher passes the call to that host's agent,
+# which asks its own proxy and sends the answer back with its next sync.
+CACHE_RELAY_SECONDS = 20          # how long the dashboard waits for another host's answer
+CACHE_RELAY_CLEANUP_SECONDS = 630 # ... for a cleanup, which may take up to 600 s there
+CACHE_RELAY_MAX_WAITING = 4       # calls waiting per host; more are refused with 429
+CACHE_ANSWER_MAX = 1024 * 1024    # a bigger answer from an agent's proxy becomes a 502
+# The only cache API calls an agent makes for the dispatcher.
+CACHE_AGENT_CALLS = {("GET", "/v1/status"), ("GET", "/v1/entries"), ("GET", "/v1/settings"),
+                     ("PUT", "/v1/settings"), ("POST", "/v1/cleanup")}
 AGENT_HEARTBEAT_FILE = Path(os.environ.get("AGENT_HEARTBEAT_FILE", "/tmp/ldr-agent-ok"))
 
 
@@ -777,6 +799,7 @@ class RemoteHost:
         self.commands: list[dict] = []             # sent at the next sync
         self.pending: dict[str, dict] = {}         # runner name -> start not confirmed yet
         self.started: dict[str, tuple] = {}        # runner name -> (owner, repo, runner id)
+        self.cache_waiting: dict[str, dict] = {}   # cache call id -> {"event", "answer"}
 
 
 class Agents:
@@ -838,6 +861,33 @@ class Agents:
             h.commands.append({"op": "kill", "name": name})
             h.pending.pop(name, None)
 
+    def cache_request(self, hid: str, method: str, path: str, body: dict | None = None,
+                      timeout: float | None = None, now: float | None = None) -> tuple[int, dict]:
+        """Call host `hid`'s cache API through its agent, and wait for the answer."""
+        if hid not in self.config():
+            return 400, {"message": f"Unknown host {hid!r}."}
+        view = next((v for v in self.views(now) if v["id"] == hid), None)
+        if not view or not view["online"]:
+            return 503, {"message": f"{hid} is offline, so its cache can't be reached."}
+        if timeout is None:
+            timeout = CACHE_RELAY_CLEANUP_SECONDS if path.startswith("/v1/cleanup") else CACHE_RELAY_SECONDS
+        cid = secrets.token_hex(8)
+        waiter = {"event": threading.Event(), "answer": None}
+        with self.lock:
+            h = self._host(hid)
+            if len(h.cache_waiting) >= CACHE_RELAY_MAX_WAITING:
+                return 429, {"message": f"{hid} is still answering earlier cache requests. Try again shortly."}
+            h.cache_waiting[cid] = waiter
+            h.commands.append({"op": "cache", "id": cid, "method": method, "path": path, "body": body})
+        try:
+            if not waiter["event"].wait(timeout):
+                return 504, {"message": f"{hid} is taking too long to answer. Try again in a minute."}
+            return waiter["answer"]
+        finally:
+            with self.lock:
+                h.cache_waiting.pop(cid, None)
+                h.commands = [c for c in h.commands if c.get("id") != cid]   # not sent yet: drop it
+
     def sync(self, hid: str, report: dict, now: float | None = None) -> dict:
         """One agent sync: take its report, hand back its commands."""
         now = now or time.time()
@@ -867,6 +917,16 @@ class Agents:
                 ids = h.started.pop(name, None) if isinstance(name, str) else None
                 if ids and name not in names:
                     self.to_delete.append(ids)
+            for r in _as_list(report.get("cache_results")):
+                cid = r.get("id") if isinstance(r, dict) else None
+                waiter = h.cache_waiting.get(cid) if isinstance(cid, str) else None
+                if waiter is None:
+                    continue                            # unknown, or the dashboard stopped waiting
+                status, out = r.get("status"), r.get("body")
+                ok = isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599
+                waiter["answer"] = (status, out) if ok and isinstance(out, dict) else (
+                    502, {"message": f"{hid} sent back an answer that can't be read."})
+                waiter["event"].set()
             commands, h.commands = h.commands, []
             repos = ({c["repo"] for c in containers} | {p["ids"][1] for p in h.pending.values()})
             confirmed = {r: round(max(0.0, now - self.confirmed[r]), 1) for r in repos if r in self.confirmed}
@@ -1140,6 +1200,64 @@ class AgentState:
         self.fail_closed = WATCHDOG_FAIL_CLOSED_SECONDS
         self.last_ok = now or time.time()
         self.last_warning = 0.0
+        # Cache API calls for the dispatcher, answered one at a time in a worker thread
+        # so a long cleanup never holds up syncs.
+        self.cache_calls: deque = deque(maxlen=20)
+        self.cache_results: list[dict] = []
+        self.cache_lock = threading.Lock()
+        self.cache_ready = threading.Condition(self.cache_lock)
+        self.cache_worker: threading.Thread | None = None
+        self.wake = threading.Event()               # set when there is an answer to send
+        self.cache_call = cache_api                 # replaced in tests
+
+    def queue_cache(self, cmd: dict) -> None:
+        with self.cache_lock:
+            self.cache_calls.append(cmd)
+            self.cache_ready.notify()
+            if self.cache_worker is None:
+                self.cache_worker = threading.Thread(target=self._cache_loop, name="cache-calls", daemon=True)
+                self.cache_worker.start()
+
+    def _cache_loop(self) -> None:
+        while True:
+            with self.cache_lock:
+                while not self.cache_calls:
+                    self.cache_ready.wait()
+                cmd = self.cache_calls.popleft()
+            result = agent_cache_call(cmd, self.cache_call)
+            with self.cache_lock:
+                self.cache_results.append(result)
+            self.wake.set()
+
+    def take_cache_results(self) -> list[dict]:
+        with self.cache_lock:
+            out, self.cache_results = self.cache_results, []
+            return out
+
+    def return_cache_results(self, results: list[dict]) -> None:
+        """Not delivered (the sync failed): send them with the next one."""
+        with self.cache_lock:
+            self.cache_results[:0] = results
+
+
+def agent_cache_call(cmd: dict, call=None) -> dict:
+    """Run one cache API call the dispatcher asked for, if it is on the allow-list."""
+    call = call or cache_api
+    cid = cmd.get("id") if isinstance(cmd.get("id"), str) else ""
+    method, path, body = cmd.get("method"), cmd.get("path"), cmd.get("body")
+    base, _, query = path.partition("?") if isinstance(path, str) else ("", "", "")
+    if ((method, base) not in CACHE_AGENT_CALLS or (query and base != "/v1/entries") or len(path) > 2000
+            or any(ch in path for ch in " \r\n\t#") or not (body is None or isinstance(body, dict))):
+        log.warning("refusing cache call %r %r from the dispatcher", method, str(path)[:100])
+        return {"id": cid, "status": 403, "body": {"message": "That cache call is not allowed on this host."}}
+    try:
+        status, out = call(method, path, body, 600 if base == "/v1/cleanup" else 12)
+    except Exception as e:
+        log.warning("cache call %s %s failed: %s", method, base, e)
+        status, out = 503, {"message": "The caching proxy on this host didn't answer."}
+    if len(json.dumps(out)) > CACHE_ANSWER_MAX:
+        status, out = 502, {"message": "The answer was too big to send. Show fewer files per page."}
+    return {"id": cid, "status": status, "body": out}
 
 
 def agent_verdict(view: dict, state: AgentState, now: float) -> str | None:
@@ -1156,6 +1274,9 @@ def agent_verdict(view: dict, state: AgentState, now: float) -> str | None:
 
 
 def run_agent_command(dk, sock_gid: int, cmd: dict, state: AgentState) -> None:
+    if isinstance(cmd, dict) and cmd.get("op") == "cache":
+        state.queue_cache(cmd)
+        return
     name = cmd.get("name") if isinstance(cmd, dict) else None
     if not isinstance(name, str) or not RUNNER_NAME_RE.fullmatch(name):
         return
@@ -1220,6 +1341,9 @@ def agent_step(dk, sock_gid: int, sync, state: AgentState) -> bool:
               "cache_volumes": sorted(cache_volume_names(dk))[:5000], "image": image,
               "proxy": proxy is not None, "gateway": bool(proxy and proxy["gateway"]),
               "results": state.results, "removed": state.removed}
+    cache_results = state.take_cache_results()
+    if cache_results:
+        report["cache_results"] = cache_results
     ran = False
     try:
         resp = sync(report)
@@ -1228,6 +1352,7 @@ def agent_step(dk, sock_gid: int, sync, state: AgentState) -> bool:
             log.warning("can't reach the dispatcher: %s", e)
             state.last_warning = now
         resp = None
+        state.return_cache_results(cache_results)
     if resp is not None:
         now = time.time()
         state.last_ok = now
@@ -1295,19 +1420,24 @@ def run_agent() -> int:
                      "--profile build-only build", RUNNER_IMAGE)
         return 1
     stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
     state = AgentState()
+    def _stop(*_):
+        stop.set()
+        state.wake.set()
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
     log.info("agent %s: syncing with %s (certificate sha256 %s); fail-closed after %ss",
              HOST_NAME, DISPATCHER_URL, pin, WATCHDOG_FAIL_CLOSED_SECONDS)
     sync = lambda report: agent_sync(DISPATCHER_URL, HOST_NAME, key, pin, report)
     while not stop.is_set():
+        state.wake.clear()    # an answer that gets ready during this round wakes the next one
         try:
             ran = agent_step(dk, sock_gid, sync, state)
         except Exception as e:
             log.exception("agent round failed: %s", e)
             ran = False
-        stop.wait(0.5 if ran else state.sync_seconds)
+        # Sync again at once when a cache answer is ready, so the dashboard isn't kept waiting.
+        state.wake.wait(0.5 if ran else state.sync_seconds)
     log.info("stopping; running jobs are left to finish")
     return 0
 
@@ -2424,7 +2554,8 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
             if path in ("/api/cache/settings", "/api/cache/cleanup"):
                 if u["role"] != "owner":
                     return self._json(403, {"message": "Only owners can change the cache."})
-                code, out = change_cache(user, path.rsplit("/", 1)[1], body)
+                host = (parse_qs(self.path.partition("?")[2]).get("host") or [""])[0].strip().lower()
+                code, out = change_cache(user, path.rsplit("/", 1)[1], body, host, d.agents)
                 return self._json(code, out)
             try:
                 code, msg = force_kill_runner(dk(), arg("container"), d.pending_deletes, user)
@@ -2497,8 +2628,11 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                     return self._json(403, {"message": "Only owners can change settings."})
                 return self._json(200, runner_settings())
             if path in cache_paths and not u["must_change"]:
-                target = "/v1/" + path.rsplit("/", 1)[1] + (f"?{query}" if query else "")
-                return self._json(*cache_api("GET", target))
+                host = (parse_qs(query).get("host") or [""])[0].strip().lower()
+                rest = "&".join(part for part in query.split("&")
+                                if part and unquote_plus(part.split("=", 1)[0]) != "host")
+                target = "/v1/" + path.rsplit("/", 1)[1] + (f"?{rest}" if rest else "")
+                return self._json(*host_cache_api(d.agents, host, "GET", target))
             if u["must_change"]:  # nothing else until the temporary password is replaced
                 return self._json(200, dict(me, now=time.time()))
             snap = dict(d.snapshot, now=time.time(), watchdog_alive=wd.is_alive(), paused=paused(), **me)

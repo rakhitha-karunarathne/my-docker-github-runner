@@ -208,6 +208,12 @@ The dispatcher can start runners on other Docker hosts, each running an agent
   its runner containers, cache volume names, health, start results and removed
   runners. It gets its commands (start, kill), and for each of its repos how long ago
   it was confirmed private, and which are revoked.
+- **Cache page for another host** (`Agents.cache_request`): a dashboard cache call with
+  `?host=<id>` is queued as a `cache` command for that host and waits for its answer
+  (up to `CACHE_RELAY_SECONDS`, 630 s for a cleanup; at most
+  `CACHE_RELAY_MAX_WAITING` per host). The agent runs it in a worker thread against
+  its own proxy's socket (`agent_cache_call`, allow-listed to the five calls the page
+  uses) and sends the answer with an immediate sync, in `cache_results`.
 - **Confirmation**: a start not seen in a report within `START_CONFIRM_SECONDS` is
   given up: its registration is deleted, so the job starts elsewhere.
 - **Offline hosts** (no sync for `AGENT_OFFLINE_SECONDS`) get no work, and their
@@ -244,6 +250,10 @@ The dispatcher can start runners on other Docker hosts, each running an agent
 | GET | `/api/cache/status`, `/api/cache/entries`, `/api/cache/settings` | yes | passed on to the proxy's `GET /v1/...` (below); 503 if the proxy is off |
 | POST | `/api/cache/settings` | owner | passed on to `PUT /v1/settings` |
 | POST | `/api/cache/cleanup` | owner | passed on to `POST /v1/cleanup` |
+
+Each `/api/cache/...` call takes `?host=<id>` for another host's cache, passed on
+through its agent (section 3.5): 400 for an unknown host, 503 if it is offline, 429 if
+it has too many calls waiting, 504 if it doesn't answer in time.
 
 The proxy's own API (JSON over the Unix socket `/run/ldr-cache/api.sock`, no sign-in;
 only the dispatcher can reach it):

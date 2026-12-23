@@ -21,6 +21,8 @@ services:
       # agent.key (from add-host on the dispatcher) and dispatcher.crt (the dispatcher's
       # secrets/dashboard/agent-tls.crt)
       - ./secrets/agent:/run/secrets/agent:ro
+      # This host's cache API socket, for the dispatcher's cache page
+      - proxy-api:/run/ldr-cache
     # Outbound only: the agent calls the dispatcher; nothing is published here.
     healthcheck:
       test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(time.time() - os.path.getmtime('/tmp/ldr-agent-ok') > 120)"]

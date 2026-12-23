@@ -391,7 +391,9 @@ function render() {
           : h.drain ? '<span class="pill p-queue">draining</span>'
           : !h.image ? '<span class="pill p-bad">no runner image</span>'
           : '<span class="pill p-ok">online</span>';
-        const proxy = !h.online ? "–" : h.proxy ? (h.gateway ? "on, gateway" : "on") : '<span class="muted">off</span>';
+        const proxy = !h.online ? "–" : h.proxy
+          ? `<a href="/cache${h.local ? "" : "?host=" + encodeURIComponent(h.id)}" title="Cache of ${esc(h.id)}">${h.gateway ? "on, gateway" : "on"}</a>`
+          : '<span class="muted">off</span>';
         return `<tr><td class="mono">${esc(h.id)}${h.local ? '<span class="tag">this machine</span>' : ""}</td>
           <td>${state}</td>
           <td class="num">${esc(h.running)}${h.pending ? ` <span class="muted">+${esc(h.pending)} starting</span>` : ""} / ${esc(h.max_runners)}</td>
