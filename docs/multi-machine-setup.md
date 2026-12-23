@@ -129,7 +129,10 @@ to its Docker Engine settings, as on the laptop (see the README).
 ## 3. Updating
 
 - **The Dell:** drain it in the dashboard, wait for its running jobs, run
-  `deploy-agent.cmd`, then click **take new jobs**.
+  `deploy-agent.cmd`, then click **take new jobs**. A host without git gets the code
+  through a shared folder instead: `update-dell.cmd` on the laptop copies the committed
+  code to `\\192.168.1.77\git-hub-runner-workspace\my-docker-github-runner` (or the
+  folder given as its argument), keeping that host's `.env` and `secrets\`.
 - **The laptop:** pause new jobs as before deploying. While the dispatcher restarts,
   runners on the Dell keep going; they are stopped only if the dispatcher stays away
   longer than 300 s.
