@@ -58,6 +58,9 @@ class FakeGH:
         self.deleted.append((full, rid))
 
 
+NO_AGENTS_FILE = Path(tempfile.gettempdir()) / "ldr-tests-no-such-dir" / "agents.json"
+
+
 def bare_dispatcher(repos=None):
     """A Dispatcher without __init__ (which talks to Docker and GitHub)."""
     d = object.__new__(D.Dispatcher)
@@ -69,6 +72,7 @@ def bare_dispatcher(repos=None):
     d.repo_state, d.pushed_at, d.next_poll, d.hot_until, d.active_runs = {}, {}, {}, {}, {}
     d.prev_local, d.recent = {}, deque(maxlen=30)
     d.pending_deletes = deque()
+    d.agents = D.Agents(NO_AGENTS_FILE)
     d.snapshot = {"generated_at": 0}
     return d
 
@@ -983,7 +987,8 @@ class Dashboard(unittest.TestCase):
         cls.patches = [mock.patch.object(D, "DASHBOARD_PORT", cls.port),
                        mock.patch.object(D, "DASHBOARD_USERS_FILE", users_file),
                        mock.patch.object(D, "DASHBOARD_JWT_KEY_FILE", Path(cls.tmp.name) / "jwt.key"),
-                       mock.patch.object(D, "DASHBOARD_SETTINGS_FILE", Path(cls.tmp.name) / "settings.json")]
+                       mock.patch.object(D, "DASHBOARD_SETTINGS_FILE", Path(cls.tmp.name) / "settings.json"),
+                       mock.patch.object(D, "AGENTS_FILE", Path(cls.tmp.name) / "agents.json")]
         cls.dk = mock.Mock()
         cls.dk.containers.list.return_value = [runner_container("ldr-r-live")]
         cls.patches.append(mock.patch.object(D.docker, "from_env", return_value=cls.dk))
@@ -991,6 +996,8 @@ class Dashboard(unittest.TestCase):
             p.start()
         fake = mock.Mock()
         fake.pending_deletes = deque()
+        fake.agents = D.Agents()          # reads the patched AGENTS_FILE
+        cls.fake = fake
         fake.snapshot = {"generated_at": time.time(), "repos": [{"repo": "o/r", "jobs": []}]}
         wd = threading.Thread(target=time.sleep, args=(60,), daemon=True)
         wd.start()
@@ -1154,6 +1161,27 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(code, 200, body)
         self.assertIn("by admin", D.EVENTS[0]["message"])
         self.assertEqual(self.post({"container": "nope"}, token=self.status()["csrf"])[0], 404)
+
+    def test_kill_reaches_runner_on_another_host(self):
+        D.save_agents_config({"dell": {"key_sha256": D.key_hash("k"), "max_runners": 2, "drain": False}})
+        self.fake.agents.sync("dell", {"containers": [{"name": "ldr-r-far", "status": "running", "owner": "o",
+                                                       "repo": "o/r", "runner_id": "77", "created": 1}]})
+        code, body = self.post({"container": "ldr-r-far"}, token=self.status()["csrf"])
+        self.assertEqual(code, 200, body)
+        self.assertIn(("o", "o/r", "77"), self.fake.pending_deletes)
+        self.assertEqual(self.fake.agents.sync("dell", {})["commands"], [{"op": "kill", "name": "ldr-r-far"}])
+
+    def test_hosts_api_is_owner_only_and_validated(self):
+        D.save_agents_config({"dell": {"key_sha256": D.key_hash("k"), "max_runners": 2, "drain": False}})
+        bob = self.login_cookie("bob", PASSWORD)
+        self.assertEqual(self.call(bob, "/api/hosts", {"host": "dell", "max_runners": 1})[0], 403)
+        self.assertEqual(self.call(self.cookie, "/api/hosts", {"host": "dell", "max_runners": 99})[0], 400)
+        self.assertEqual(self.call(self.cookie, "/api/hosts", {"host": "nope", "drain": True})[0], 404)
+        code, body, _ = self.call(self.cookie, "/api/hosts", {"host": "dell", "max_runners": 3})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(self.call(self.cookie, "/api/hosts", {"host": "dell", "drain": True})[0], 200)
+        self.assertEqual(D.load_agents_config()["dell"], {"key_sha256": D.key_hash("k"), "max_runners": 3,
+                                                          "drain": True})
 
     def test_change_password_end_to_end(self):
         mine, elsewhere = self.login_cookie("carol", PASSWORD), self.login_cookie("carol", PASSWORD)

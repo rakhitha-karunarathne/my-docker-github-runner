@@ -15,7 +15,9 @@ dispatcher (always on)                       gh-runner (one per job, short-lived
 ```
 
 Design docs: [requirements](docs/requirements.md) and [architecture](docs/architecture.md).
-Planned, not built: [one dispatcher with agents on several machines](docs/multi-machine-plan.md).
+Several Docker hosts: one dispatcher can also start runners on other machines, through
+an agent on each; see [multi-machine-setup.md](docs/multi-machine-setup.md) (design:
+[multi-machine-plan.md](docs/multi-machine-plan.md)).
 
 ## 1. Create the access tokens (one per owner)
 
@@ -215,7 +217,7 @@ Owners can change these in the dashboard (**settings**) without a restart:
 
 | Setting | Default from `.env` | Values |
 |---|---|---|
-| Max concurrent runners | `MAX_RUNNERS` | 0 to 64; 0 pauses new runners |
+| Max concurrent runners (on this machine) | `MAX_RUNNERS` | 0 to 64; 0 starts no runners here |
 | Memory per runner | `RUNNER_MEMORY` | a size such as `512m` or `4g` (at least `6m`), or empty for no limit |
 | CPUs per runner | `RUNNER_CPUS` | a number such as `2` or `1.5`, or empty for no limit |
 
@@ -225,6 +227,8 @@ Owners can change these in the dashboard (**settings**) without a restart:
   limits they started with, and lowering the max never stops a running job.
 - Overrides are saved in `secrets/dashboard/settings.json`. Delete that file to
   go back to the `.env` values.
+- With [other Docker hosts](docs/multi-machine-setup.md), each one's max runners
+  is set in the dashboard's **Docker hosts** table; memory and CPUs apply on every host.
 
 ### Pausing new jobs (for deploys)
 

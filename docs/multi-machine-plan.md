@@ -1,12 +1,13 @@
 # Plan: one dispatcher, agents on several machines
 
-**Status: planned, not built. Chosen: approach A.** Nothing here is implemented, and
-nothing has been tested on several machines or on a real swarm. Today the system runs on
-one machine; see [architecture.md](architecture.md) and
-[requirements.md](requirements.md) for what exists.
+**Status: approach A is built** (phases 1 to 4, with the gaps listed under "Built so
+far" in section 6). It is covered by unit tests and was tried with real Docker and a real
+HTTPS connection on one machine, but **not yet on two machines**. Approach B is not
+built. Setup: [multi-machine-setup.md](multi-machine-setup.md).
 
 **Decision:** one dispatcher, on the laptop, manages any number of Docker hosts. An agent
-runs on each host, including the laptop, and each host has its own runner limit. The
+runs on each other host, and each host has its own runner limit. On the dispatcher's own
+machine the dispatcher starts runners itself, without a separate agent. The
 first two hosts are the laptop and the Dell, both Windows with Docker Desktop
 (section 3.4).
 
@@ -408,6 +409,28 @@ draining are easier to manage from one dispatcher that sees every host.
 To keep B possible, phases 1 to 3 should put users and settings behind one small storage
 interface, and keep the agent's connection settings (address, certificate, key) in
 configuration.
+
+**Built so far (approach A):**
+
+- Phases 1 and 2: the container-starting part (`start_runner`) is shared by the
+  dispatcher and the agent (`dispatcher.py agent`). The connection is HTTPS with a
+  pinned certificate and a key per host (`add-host`). The agent confirms starts, and
+  fails closed by itself. Orphan cleanup, idle cleanup and the watchdog cover every host.
+- Phase 3: host choice (cache first, then free slots), a runner limit per host, drain,
+  and the hosts table in the dashboard.
+- Phase 4: `docker-compose.agent.yml`, `deploy-agent.cmd`, the setup, backup and move
+  guide. The failure cases (agent gone, host lost, connection cut, start not confirmed,
+  dispatcher gone) are unit tests, not tests on two machines.
+
+Differences from the plan, and what is not built:
+
+- The dispatcher's own machine runs no separate agent: the dispatcher starts runners
+  there itself, as before. Its limit is the `max_runners` setting.
+- Memory and CPUs per runner stay one setting for all hosts; only the runner limit is
+  per host. There is no total limit across hosts, and no preference by job label.
+- The cache page shows only the dispatcher's machine.
+- The dispatcher doesn't refuse agents of another version yet: update all hosts together.
+- Users and settings are not behind a storage interface yet (needed only for B).
 
 To check before phase 5:
 

@@ -73,6 +73,8 @@
   .kill { font: inherit; font-size: 12px; color: var(--red); background: transparent; border: 1px solid var(--red);
           border-radius: 6px; padding: 1px 8px; cursor: pointer; margin-left: 8px; white-space: nowrap; }
   .kill:hover { background: var(--red-bg); }
+  .hostmax { width: 64px; font: inherit; font-size: 12px; padding: 2px 6px; border: 1px solid var(--line);
+             border-radius: 6px; background: transparent; color: inherit; }
   .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin-left: 6px; }
   .empty { background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; padding: 22px; text-align: center; color: var(--muted); }
   .wrap { overflow-x: auto; }
@@ -132,6 +134,11 @@
     <label class="toggle"><input type="checkbox" id="showHosted" checked> show GitHub-hosted jobs</label>
   </div>
   <div id="projects"></div>
+
+  <div id="hostsWrap" hidden>
+    <h2>Docker hosts</h2>
+    <div id="hosts"></div>
+  </div>
 
   <h2>Runner containers</h2>
   <div id="runners"></div>
@@ -194,7 +201,7 @@
     <h3>Runner settings</h3>
     <div class="sub">Defaults come from the configuration (<span class="mono">.env</span>). Changes apply to runners
       started from now on; runners already running keep their limits.</div>
-    <label for="setMax">Max concurrent runners <span class="muted">(0 pauses new runners)</span></label>
+    <label for="setMax">Max concurrent runners on this machine <span class="muted">(0 pauses new runners)</span></label>
     <input id="setMax" type="number" min="0" max="64" step="1" required>
     <div class="sub setinfo" id="infoMax"></div>
     <label for="setMem">Memory per runner <span class="muted">(e.g. 512m, 4g; empty = no limit)</span></label>
@@ -288,9 +295,11 @@ function render() {
   const waitingSlot = local.filter(j => j.phase === "waiting for free slot").length;
   const queuedLocal = local.filter(j => j.status === "queued").length;
   const hosted = all.filter(j => !j.local).length;
-  const containersUp = (data.containers || []).filter(c => c.status === "running").length;
+  const containersUp = (data.containers || []).filter(c => c.status === "running" && c.online !== false).length;
+  const hosts = data.hosts || [];
+  const multiHost = hosts.length > 1;
   const served = Object.values(data.served || {}).reduce((a, b) => a + b, 0);
-  const max = data.max_runners ?? 1;
+  const max = data.capacity ?? data.max_runners ?? 1;
   const rates = Object.entries(data.rate || {}).filter(([, r]) => r && r.limit);
   const minRate = rates.length ? rates.reduce((m, [, r]) => Math.min(m, r.remaining / r.limit), 1) : null;
 
@@ -301,6 +310,8 @@ function render() {
   if (now - lastFetchOk > 20) alerts.push("Can't reach the dispatcher.");
   const recentCrit = (data.events || []).filter(e => e.level === "critical" && now - e.time < 3600);
   recentCrit.forEach(e => alerts.push(`${e.repo}: ${e.message}`));
+  hosts.filter(h => !h.online && h.last_seen).forEach(h =>
+    alerts.push(`Host ${h.id} is offline: it gets no new jobs, and queued jobs start on the other hosts.`));
   $("alerts").innerHTML = alerts.length
     ? `<div class="alert">${alerts.map(a => `<div>${esc(a)}</div>`).join("")}</div>` : "";
 
@@ -313,7 +324,7 @@ function render() {
       ${queuedLocal ? ` ${queuedLocal} job${queuedLocal === 1 ? "" : "s"} queued on GitHub will start after you resume.` : ""}</div></div>` : "";
 
   $("tiles").innerHTML = `
-    <div class="tile"><div class="k">Runner slots in use</div>
+    <div class="tile"><div class="k">Runner slots in use${multiHost ? ` <span class="muted">(${hosts.filter(h => h.online).length} of ${hosts.length} hosts online)</span>` : ""}</div>
       <div class="v">${containersUp} <small>/ ${max}${data.paused || max === 0 ? " (paused)" : ""}</small></div>
       <div class="bar"><i style="width:${max ? Math.min(100, containersUp / max * 100) : (containersUp ? 100 : 0)}%"></i></div></div>
     <div class="tile"><div class="k">Running locally</div><div class="v">${running}</div></div>
@@ -368,19 +379,43 @@ function render() {
     }).join("")}</div>`).join("")
     : `<div class="empty">No active jobs right now.</div>`;
 
+  // Docker hosts (only shown when there is more than this machine)
+  $("hostsWrap").hidden = !multiHost;
+  const editing = document.activeElement && document.activeElement.classList.contains("hostmax");
+  if (multiHost && !editing) {
+    const owner = data.role === "owner";
+    $("hosts").innerHTML = `<div class="card"><div class="wrap"><table>
+      <tr><th>Host</th><th>State</th><th>Runners</th><th class="hide-sm">Caching proxy</th><th class="hide-sm">Last contact</th>${owner ? "<th>Max runners</th><th></th>" : ""}</tr>
+      ${hosts.map(h => {
+        const state = !h.online ? (h.last_seen ? '<span class="pill p-bad">offline</span>' : '<span class="pill p-gray">not connected yet</span>')
+          : h.drain ? '<span class="pill p-queue">draining</span>'
+          : !h.image ? '<span class="pill p-bad">no runner image</span>'
+          : '<span class="pill p-ok">online</span>';
+        const proxy = !h.online ? "–" : h.proxy ? (h.gateway ? "on, gateway" : "on") : '<span class="muted">off</span>';
+        return `<tr><td class="mono">${esc(h.id)}${h.local ? '<span class="tag">this machine</span>' : ""}</td>
+          <td>${state}</td>
+          <td class="num">${esc(h.running)}${h.pending ? ` <span class="muted">+${esc(h.pending)} starting</span>` : ""} / ${esc(h.max_runners)}</td>
+          <td class="hide-sm">${proxy}</td>
+          <td class="hide-sm num">${h.local ? "–" : ago(h.last_seen)}</td>
+          ${owner ? `<td><input class="hostmax" type="number" min="0" max="64" step="1" value="${esc(h.max_runners)}"
+                       data-host="${esc(h.id)}" aria-label="Max runners on ${esc(h.id)}" title="Press Enter to save"></td>
+            <td>${h.local ? "" : `<button class="signout" type="button" data-drain="${esc(h.id)}" data-on="${h.drain ? "" : "1"}">${h.drain ? "take new jobs" : "drain"}</button>`}</td>` : ""}</tr>`;
+      }).join("")}</table></div></div>`;
+  }
+
   // runner containers
   const jobByRunner = Object.fromEntries(local.filter(j => j.runner).map(j => [j.runner, j]));
   const cs = (data.containers || []).slice().sort((a, b) => b.created - a.created);
   $("runners").innerHTML = cs.length ? `<div class="card"><div class="wrap"><table>
-      <tr><th>Container</th><th>Repo</th><th>State</th><th>Job</th><th>Age</th><th></th></tr>
+      <tr><th>Container</th>${multiHost ? "<th>Host</th>" : ""}<th>Repo</th><th>State</th><th>Job</th><th>Age</th><th></th></tr>
       ${cs.map(c => {
         const j = jobByRunner[c.name];
-        return `<tr><td class="mono">${esc(c.name)}</td><td>${esc(c.repo)}</td>
+        return `<tr><td class="mono">${esc(c.name)}</td>${multiHost ? `<td class="mono">${esc(c.host)}${c.online === false ? ' <span class="pill p-bad">offline</span>' : ""}</td>` : ""}<td>${esc(c.repo)}</td>
           <td>${c.status === "running" ? (j ? '<span class="pill p-run">busy</span>' : '<span class="pill p-start">idle / connecting</span>')
                                        : `<span class="pill p-gray">${esc(c.status)}</span>`}</td>
           <td>${j ? `${esc(j.workflow)} · ${esc(j.name)}` : '<span class="muted">–</span>'}</td>
           <td class="num">${dur(now - c.created)}</td>
-          <td>${c.status === "running" ? killBtn(c.name, j ? `${j.workflow} · ${j.name}` : "") : ""}</td></tr>`;
+          <td>${c.status === "running" && c.online !== false ? killBtn(c.name, j ? `${j.workflow} · ${j.name}` : "") : ""}</td></tr>`;
       }).join("")}</table></div></div>`
     : `<div class="empty">No runner containers. Runners start automatically when a local job is queued.</div>`;
 
@@ -601,6 +636,29 @@ $("settingsForm").addEventListener("submit", ev => {
   saveSettings(body);
 });
 
+// ---- Docker hosts (owners only): limit per host, drain ----
+async function saveHost(body) {
+  const [ok, status, j] = await api("/api/hosts", body);
+  if (!ok) alert(j.message || `Failed (${status}).`);
+  poll();
+}
+document.addEventListener("change", ev => {
+  const input = ev.target.closest("input.hostmax");
+  if (!input) return;
+  const n = Number(input.value);
+  if (!Number.isInteger(n) || n < 0 || n > 64) return alert("Max runners must be a whole number from 0 to 64.");
+  input.blur();
+  saveHost({ host: input.dataset.host, max_runners: n });
+});
+document.addEventListener("click", ev => {
+  const btn = ev.target.closest("button[data-drain]");
+  if (!btn) return;
+  const on = !!btn.dataset.on, host = btn.dataset.drain;
+  if (on && !confirm(`Drain ${host}?\n\nIts running jobs finish normally; it gets no new jobs until you undo this.`)) return;
+  btn.disabled = true;
+  saveHost({ host, drain: on });
+});
+
 $("pauseBtn").addEventListener("click", async () => {
   const pause = !data.paused;
   if (!confirm(pause
@@ -645,18 +703,18 @@ $("signout").addEventListener("click", async () => {
 
 let runningContainers = new Set();
 function killBtn(name, label) {
-  return `<button class="kill" data-kill="${esc(name)}" data-label="${esc(label)}" title="Force-kill this local runner">force kill</button>`;
+  return `<button class="kill" data-kill="${esc(name)}" data-label="${esc(label)}" title="Force-kill this runner">force kill</button>`;
 }
 document.addEventListener("click", async ev => {
   const btn = ev.target.closest("button[data-kill]");
   if (!btn) return;
   const name = btn.dataset.kill, label = btn.dataset.label;
   const warning =
-    `FORCE-KILL local runner "${name}"?` + (label ? `
+    `FORCE-KILL runner "${name}"?` + (label ? `
 Job: ${label}` : "") + `
 
 ` +
-    `• The job stops immediately on this machine.
+    `• The job stops immediately (on another host: at its agent's next sync, within seconds).
 ` +
     `• GitHub will mark the job FAILED with a generic "runner lost communication / shutdown" message. ` +
     `It will NOT say that you stopped it.
