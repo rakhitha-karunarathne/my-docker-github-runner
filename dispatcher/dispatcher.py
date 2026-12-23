@@ -28,6 +28,8 @@ import re
 import secrets
 import signal
 import socket
+import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -36,7 +38,7 @@ from datetime import datetime
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import docker
 import requests
@@ -109,6 +111,28 @@ CACHE_PROXY_GATEWAY_READY = "/run/ldr-gateway"
 # The proxy's management API (proxy/cache_manager.py): HTTP over a Unix socket in a
 # volume only the proxy and this container mount, so jobs can't reach it.
 CACHE_API_SOCKET = os.environ.get("CACHE_API_SOCKET", "/run/ldr-cache/api.sock")
+
+# Several Docker hosts: this dispatcher starts runners on its own Docker host and,
+# through an agent on each other host, on those too (see docs/multi-machine-plan.md).
+# Host ids: lowercase letters, digits and "-". This machine's id is HOST_NAME.
+HOST_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+HOST_NAME = (os.environ.get("HOST_NAME", "").strip().lower() or "local")
+# Dispatcher: HTTPS port the agents call (0 = no agents). Agents, their keys and
+# per-host limits are kept in AGENTS_FILE (see hosts_cli); the TLS certificate the
+# agents pin is created on first start in AGENT_TLS_DIR.
+AGENT_PORT = _env_int("AGENT_PORT", 0)
+AGENTS_FILE = Path(os.environ.get("AGENTS_FILE", "/run/secrets/dashboard/agents.json"))
+AGENT_TLS_DIR = Path(os.environ.get("AGENT_TLS_DIR", "/run/secrets/dashboard"))
+AGENT_SYNC_SECONDS = _env_int("AGENT_SYNC_SECONDS", 5)
+# A host that hasn't synced this long is offline: it gets no work, and its runners stop counting.
+AGENT_OFFLINE_SECONDS = _env_int("AGENT_OFFLINE_SECONDS", 30)
+# A start an agent hasn't confirmed this long is given up: its registration is deleted,
+# so the job is started on another host.
+START_CONFIRM_SECONDS = _env_int("START_CONFIRM_SECONDS", 120)
+# Agent: where the dispatcher is, and the key and dispatcher certificate it was given
+DISPATCHER_URL = os.environ.get("DISPATCHER_URL", "").strip()
+AGENT_KEY_FILE = Path(os.environ.get("AGENT_KEY_FILE", "/run/secrets/agent/agent.key"))
+AGENT_CERT_FILE = Path(os.environ.get("AGENT_CERT_FILE", "/run/secrets/agent/dispatcher.crt"))
 
 # container labels
 L_APP = "gh-dispatcher"
@@ -383,6 +407,75 @@ def kill_container(c) -> None:
         pass
 
 
+def _label_float(v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def container_view(c) -> dict:
+    """What the dispatcher needs to know about one runner container, on any host."""
+    lb = c.labels or {}
+    return {"name": c.name, "status": c.status, "owner": lb.get(L_OWNER, ""), "repo": lb.get(L_REPO, ""),
+            "runner_id": lb.get(L_RUNNER_ID) or "", "created": _label_float(lb.get(L_CREATED)),
+            "cache_slot": lb.get(L_CACHE_SLOT, "")}
+
+
+RUNNER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+REPO_RE = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}")
+
+
+def start_runner(dk: docker.DockerClient, sock_gid: int, owner: str, full: str, name: str,
+                 runner_id, jit_config: str, limits: dict):
+    """Start one JIT runner container on this Docker host. Everything that differs
+    between hosts (cache slot, caching proxy and gateway, socket group) is looked up
+    here, on the host that runs it. Raises if the container can't be started."""
+    labels = {L_APP: NAME_PREFIX, L_OWNER: owner, L_REPO: full,
+              L_RUNNER_ID: str(runner_id), L_CREATED: str(time.time())}
+    volumes = {DOCKER_SOCK: {"bind": DOCKER_SOCK, "mode": "rw"}}
+    if CACHE_VOLUMES:
+        slot = free_cache_slot(our_containers(dk), full)
+        labels[L_CACHE_SLOT] = str(slot)
+        for vol, path in CACHE_MOUNTS.items():
+            volumes[cache_volume(full, vol, slot)] = {"bind": path, "mode": "rw"}
+    environment = {"JIT_CONFIG": jit_config}
+    proxy = cache_proxy(dk) if CACHE_PROXY else None
+    if proxy:
+        environment["LDR_PROXY"] = proxy["url"]
+        volumes[CACHE_PROXY_CERT_VOLUME] = {"bind": CACHE_PROXY_CERT_DIR, "mode": "ro"}
+        if proxy["gateway"]:
+            # The entrypoint waits for this route before the job starts.
+            environment["LDR_GATEWAY"] = proxy["ip"]
+    elif CACHE_PROXY:
+        log.warning("caching proxy %s is not running: %s runs without it", CACHE_PROXY_CONTAINER, name)
+    runner = dk.containers.run(
+        RUNNER_IMAGE, detach=True, name=name,
+        environment=environment,
+        labels=labels,
+        volumes=volumes,
+        group_add=[str(sock_gid)],
+        **limits,
+    )
+    if proxy and proxy["gateway"]:
+        route_via_gateway(dk, runner, proxy)
+    return runner
+
+
+def cache_volume_names(dk: docker.DockerClient) -> set[str]:
+    """Names of this host's per-repo cache volumes (to prefer hosts that have a repo's cache)."""
+    try:
+        return {v.name for v in dk.volumes.list(filters={"name": f"{CACHE_VOLUME_PREFIX}-"})
+                if isinstance(v.name, str)}
+    except Exception as e:
+        log.debug("cache volumes: %s", e)
+        return set()
+
+
+def has_cache(volume_names: set[str], full: str) -> bool:
+    return any(cache_volume(full, vol, 0) in volume_names for vol in CACHE_MOUNTS)
+
+
 # --------------------------------------------------------------------------- #
 # Runtime settings: owners override environment defaults from the dashboard
 # --------------------------------------------------------------------------- #
@@ -605,6 +698,621 @@ def change_cache(actor: str, action: str, body: dict) -> tuple[int, dict]:
 
 
 # --------------------------------------------------------------------------- #
+# Other Docker hosts: one agent per host, managed by this dispatcher
+# --------------------------------------------------------------------------- #
+# The agent calls the dispatcher (outbound only) every AGENT_SYNC_SECONDS over HTTPS:
+# it reports its runner containers and health, and gets back the commands to run
+# (start a runner with its JIT config, kill one) and when each of its runners' repos
+# was last confirmed private. The agent pins the dispatcher's certificate; each
+# agent has its own key. The agent stops its runners by itself when their repo was
+# not confirmed private for WATCHDOG_FAIL_CLOSED_SECONDS, e.g. if the dispatcher is gone.
+AGENTS_LOCK = threading.Lock()   # serializes writes to AGENTS_FILE in this process
+AGENT_SYNC_PATH = "/agent/v1/sync"
+# Version of what agent and dispatcher send each other. A dispatcher refuses agents of
+# another version, with a message saying to update both.
+AGENT_PROTOCOL = 1
+AGENT_MAX_BODY = 2 * 1024 * 1024
+AGENT_HEARTBEAT_FILE = Path(os.environ.get("AGENT_HEARTBEAT_FILE", "/tmp/ldr-agent-ok"))
+
+
+def key_hash(key: str) -> str:
+    return hashlib.sha256((key or "").encode()).hexdigest()
+
+
+def load_agents_config(path: Path | None = None) -> dict[str, dict]:
+    """{host id: {"key_sha256", "max_runners", "drain"}} from AGENTS_FILE; invalid entries are skipped."""
+    path = path or AGENTS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        log.warning("agents: ignoring unreadable %s: %s", path, e)
+        return {}
+    hosts = data.get("hosts") if isinstance(data, dict) else None
+    out = {}
+    for hid, h in (hosts.items() if isinstance(hosts, dict) else ()):
+        if not (isinstance(hid, str) and HOST_ID_RE.fullmatch(hid) and hid != HOST_NAME and isinstance(h, dict)):
+            continue
+        key = h.get("key_sha256")
+        if not (isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key)):
+            continue
+        try:
+            limit = _norm_max_runners(h.get("max_runners", 0))
+        except ValueError:
+            limit = 0
+        out[hid] = {"key_sha256": key, "max_runners": limit, "drain": h.get("drain") is True}
+    return out
+
+
+def save_agents_config(hosts: dict[str, dict], path: Path | None = None) -> None:
+    path = path or AGENTS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"hosts": hosts}, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def _as_list(v) -> list:
+    return v[:1000] if isinstance(v, list) else []
+
+
+def _clean_view(x) -> dict | None:
+    """A container as an agent reported it, with only the fields and sizes we expect."""
+    if not isinstance(x, dict) or not isinstance(x.get("name"), str) or not RUNNER_NAME_RE.fullmatch(x["name"]):
+        return None
+    s = lambda k, n: str(x.get(k) or "")[:n]
+    return {"name": x["name"], "status": s("status", 20), "owner": s("owner", 39), "repo": s("repo", 141),
+            "runner_id": s("runner_id", 20), "created": _label_float(x.get("created")),
+            "cache_slot": s("cache_slot", 6)}
+
+
+class RemoteHost:
+    def __init__(self, hid: str):
+        self.id = hid
+        self.last_seen = 0.0
+        self.containers: list[dict] = []          # as last reported
+        self.cache_volumes: set[str] = set()
+        self.info: dict = {}                       # image / proxy / gateway ready
+        self.commands: list[dict] = []             # sent at the next sync
+        self.pending: dict[str, dict] = {}         # runner name -> start not confirmed yet
+        self.started: dict[str, tuple] = {}        # runner name -> (owner, repo, runner id)
+
+
+class Agents:
+    """What the dispatcher knows about the other hosts. Used by the main loop, the
+    watchdog thread and the agents' HTTPS threads, so every access takes the lock."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path
+        self.lock = threading.RLock()
+        self.hosts: dict[str, RemoteHost] = {}
+        self.confirmed: dict[str, float] = {}      # repo -> when last verified private
+        self.revoked: set[str] = set()             # repos found not private: runners are killed
+        self.to_delete: deque = deque()            # (owner, repo, runner id) registrations to delete
+        self._cfg: tuple = (None, {})
+
+    def config(self) -> dict[str, dict]:
+        """AGENTS_FILE, read again only when it changes (CLI or dashboard edits apply at once)."""
+        path = self.path or AGENTS_FILE
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        with self.lock:
+            if mtime != self._cfg[0]:
+                self._cfg = (mtime, load_agents_config(path) if mtime is not None else {})
+            return self._cfg[1]
+
+    def _host(self, hid: str) -> RemoteHost:
+        return self.hosts.setdefault(hid, RemoteHost(hid))
+
+    def authenticate(self, hid: str, key: str) -> bool:
+        h = self.config().get(hid)
+        given = key_hash(key)
+        return hmac.compare_digest(given, h["key_sha256"] if h else "0" * 64) and h is not None
+
+    def confirm(self, full: str, t: float | None = None) -> None:
+        with self.lock:
+            self.confirmed[full] = t or time.time()
+            self.revoked.discard(full)
+
+    def revoke(self, full: str) -> None:
+        with self.lock:
+            self.revoked.add(full)
+            self.confirmed.pop(full, None)
+
+    def queue_start(self, hid: str, cmd: dict, now: float | None = None) -> None:
+        now = now or time.time()
+        ids = (cmd["owner"], cmd["repo"], cmd["runner_id"])
+        with self.lock:
+            h = self._host(hid)
+            h.commands.append(cmd)
+            h.pending[cmd["name"]] = {"ids": ids, "deadline": now + START_CONFIRM_SECONDS}
+            h.started[cmd["name"]] = ids
+
+    def queue_kill(self, hid: str, name: str) -> None:
+        with self.lock:
+            h = self._host(hid)
+            h.commands = [c for c in h.commands if c.get("name") != name]   # drop a start not sent yet
+            h.commands.append({"op": "kill", "name": name})
+            h.pending.pop(name, None)
+
+    def sync(self, hid: str, report: dict, now: float | None = None) -> dict:
+        """One agent sync: take its report, hand back its commands."""
+        now = now or time.time()
+        raw = report.get("containers")
+        containers = [v for v in map(_clean_view, raw[:500] if isinstance(raw, list) else []) if v]
+        vols = report.get("cache_volumes")
+        with self.lock:
+            h = self._host(hid)
+            h.last_seen = now
+            h.containers = containers
+            h.cache_volumes = {v for v in (vols[:5000] if isinstance(vols, list) else []) if isinstance(v, str)}
+            h.info = {k: report.get(k) is True for k in ("image", "proxy", "gateway")}
+            for r in _as_list(report.get("results")):
+                name = r.get("name") if isinstance(r, dict) else None
+                p = h.pending.pop(name, None) if isinstance(name, str) else None
+                if p and not r.get("ok"):
+                    h.started.pop(name, None)
+                    self.to_delete.append(p["ids"])
+                    err = str(r.get("error") or "unknown error")[:200]
+                    log.warning("host %s could not start runner %s: %s", hid, name, err)
+                    add_event("warning", p["ids"][1], f"host {hid} could not start runner {name}: {err}")
+            names = {c["name"] for c in containers}
+            for name in names:
+                h.pending.pop(name, None)            # confirmed: its container is there
+            for r in _as_list(report.get("removed")):
+                name = r.get("name") if isinstance(r, dict) else None
+                ids = h.started.pop(name, None) if isinstance(name, str) else None
+                if ids and name not in names:
+                    self.to_delete.append(ids)
+            commands, h.commands = h.commands, []
+            repos = ({c["repo"] for c in containers} | {p["ids"][1] for p in h.pending.values()})
+            confirmed = {r: round(max(0.0, now - self.confirmed[r]), 1) for r in repos if r in self.confirmed}
+            revoked = sorted(self.revoked & repos)
+        return {"commands": commands, "confirmed": confirmed, "revoked": revoked,
+                "sync_seconds": AGENT_SYNC_SECONDS, "fail_closed_seconds": WATCHDOG_FAIL_CLOSED_SECONDS}
+
+    def expire(self, now: float | None = None) -> None:
+        """Starts not confirmed in time are given up, so the job can start on another host."""
+        now = now or time.time()
+        with self.lock:
+            for h in self.hosts.values():
+                for name, p in list(h.pending.items()):
+                    if now < p["deadline"]:
+                        continue
+                    self.queue_kill(h.id, name)     # in case it starts late
+                    h.started.pop(name, None)
+                    self.to_delete.append(p["ids"])
+                    log.warning("host %s did not confirm runner %s in %ss: giving it up",
+                                h.id, name, START_CONFIRM_SECONDS)
+                    add_event("warning", p["ids"][1], f"host {h.id} did not start runner {name} in time; "
+                                                      f"the job will be started on another host")
+
+    def views(self, now: float | None = None) -> list[dict]:
+        """Every configured host, for choosing where to start runners and for the dashboard."""
+        now = now or time.time()
+        cfg = self.config()
+        out = []
+        with self.lock:
+            for hid, c in sorted(cfg.items()):
+                h = self.hosts.get(hid) or RemoteHost(hid)
+                running = sum(1 for x in h.containers if x["status"] in ("running", "created", "restarting"))
+                out.append({"id": hid, "local": False, "online": now - h.last_seen < AGENT_OFFLINE_SECONDS,
+                            "last_seen": h.last_seen, "max_runners": c["max_runners"], "drain": c["drain"],
+                            "running": running, "pending": len(h.pending),
+                            "busy_slots": running + len(h.pending),
+                            "image": h.info.get("image", False), "proxy": h.info.get("proxy", False),
+                            "gateway": h.info.get("gateway", False),
+                            "containers": list(h.containers), "cache_volumes": set(h.cache_volumes)})
+        return out
+
+    def live_runner_ids(self, full: str, now: float | None = None) -> set[str]:
+        """Runner ids of repo `full` with a container on an online host, or a start under way."""
+        ids = set()
+        for v in self.views(now):
+            if v["online"]:
+                ids |= {x["runner_id"] for x in v["containers"] if x["repo"] == full}
+        with self.lock:
+            for h in self.hosts.values():
+                ids |= {p["ids"][2] for p in h.pending.values() if p["ids"][1] == full}
+        return ids
+
+    def running(self, now: float | None = None) -> list[tuple[str, dict]]:
+        """(host id, container) of every running runner on an online host."""
+        return [(v["id"], x) for v in self.views(now) if v["online"]
+                for x in v["containers"] if x["status"] == "running"]
+
+    def force_kill(self, name: str, pending_deletes: deque, user: str = "") -> tuple[int, str]:
+        """Dashboard kill of a runner on another host."""
+        for hid, x in self.running():
+            if x["name"] == name:
+                self.queue_kill(hid, name)
+                if x["runner_id"]:
+                    pending_deletes.append((x["owner"], x["repo"], x["runner_id"]))
+                by = f" by {user}" if user else ""
+                log.warning("dashboard: runner %s (%s) on %s force-killed%s", name, x["repo"], hid, by)
+                add_event("warning", x["repo"], f"runner {name} on {hid} force-killed{by} from the dashboard; "
+                                                f"GitHub will mark its job as failed")
+                return 200, f"runner {name} on {hid} is being killed"
+        return 404, "no running runner container with that name"
+
+    def kill_all(self) -> int:
+        """Fail closed: kill every runner on every host (sent at their next sync)."""
+        n = 0
+        with self.lock:
+            for hid, x in self.running():
+                self.queue_kill(hid, x["name"])
+                self.revoked.add(x["repo"])
+                n += 1
+        return n
+
+
+def update_host(actor: str, body: dict) -> tuple[int, dict]:
+    """Dashboard, owners only: {"host", "max_runners"} or {"host", "drain"}. This machine's
+    limit is the max_runners setting; a drained host finishes its jobs and gets no new ones."""
+    hid = str(body.get("host") or "").strip().lower()
+    changes = {k: body[k] for k in ("max_runners", "drain") if k in body}
+    if not changes or set(body) - {"host", "max_runners", "drain"}:
+        return 400, {"message": "Nothing to change."}
+    if hid == HOST_NAME:
+        if "drain" in changes:
+            return 400, {"message": "To stop new jobs on this machine, set its max runners to 0."}
+        return update_settings(actor, {"max_runners": changes["max_runners"]})
+    if "drain" in changes and not isinstance(changes["drain"], bool):
+        return 400, {"message": "Drain must be true or false."}
+    try:
+        if "max_runners" in changes:
+            changes["max_runners"] = _norm_max_runners(changes["max_runners"])
+    except ValueError as e:
+        return 400, {"message": str(e)}
+    with AGENTS_LOCK:
+        hosts = load_agents_config()
+        if hid not in hosts:
+            return 404, {"message": "No such host."}
+        hosts[hid].update(changes)
+        try:
+            save_agents_config(hosts)
+        except OSError as e:
+            log.error("agents: can't write %s: %s", AGENTS_FILE, e)
+            return 500, {"message": "Can't save: the agents file isn't writable by the dispatcher."}
+    what = ", ".join(f"{k}={v!r}" for k, v in changes.items())
+    log.warning("hosts: %s set %s on %s", actor, what, hid)
+    add_event("info", "dashboard", f"{actor} changed host {hid}: {what}")
+    if changes.get("drain"):
+        msg = f"{hid} is draining: its running jobs finish, and it gets no new ones."
+    else:
+        msg = f"Saved. {hid} takes new jobs within its limit."
+    return 200, {"message": msg}
+
+
+def ensure_agent_tls(tls_dir: Path | None = None) -> tuple[Path, Path]:
+    """The dispatcher's certificate and key for the agents' connection, created once
+    (self-signed; agents pin this exact certificate, so no CA or host name is involved)."""
+    tls_dir = tls_dir or AGENT_TLS_DIR
+    crt, key = tls_dir / "agent-tls.crt", tls_dir / "agent-tls.key"
+    if crt.exists() and key.exists():
+        return crt, key
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-keyout", str(key), "-out", str(crt), "-days", "3650",
+                    "-subj", "/CN=ldr-dispatcher"], check=True, capture_output=True, timeout=60)
+    try:
+        os.chmod(key, 0o600)
+    except OSError:
+        pass
+    log.warning("agents: created the certificate %s; copy it to each agent's secrets/agent/dispatcher.crt", crt)
+    return crt, key
+
+
+def cert_fingerprint(pem: str) -> str:
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+
+
+class _QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):  # failed TLS handshakes, scanners, ...
+        log.debug("agents: connection from %s failed: %s", client_address[0], sys.exc_info()[1])
+
+
+def serve_agents(d: "Dispatcher", port: int | None = None, tls_dir: Path | None = None) -> ThreadingHTTPServer:
+    """HTTPS endpoint the agents sync with. Publish it on the LAN only (see README)."""
+    crt, key = ensure_agent_tls(tls_dir)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(crt, key)
+    agents = d.agents
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            # The TLS handshake happens here, in this connection's thread, with a time limit,
+            # so a client that never finishes it can't hold up the others.
+            self.request.settimeout(30)
+            self.request.do_handshake()
+            super().setup()
+
+        def log_message(self, *args):
+            pass
+
+        def _json(self, code: int, obj: dict) -> None:
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self._json(404, {"message": "not found"})
+
+        def do_POST(self):
+            if self.path != AGENT_SYNC_PATH:
+                return self._json(404, {"message": "not found"})
+            hid = (self.headers.get("X-LDR-Host") or "").strip().lower()
+            auth = self.headers.get("Authorization") or ""
+            key = auth[7:] if auth.startswith("Bearer ") else ""
+            if not HOST_ID_RE.fullmatch(hid) or not agents.authenticate(hid, key):
+                log.warning("agents: refused a sync from %s (host %r): unknown host or wrong key",
+                            self.client_address[0], hid[:40])
+                return self._json(401, {"message": "unknown host or wrong key"})
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if not 0 < length <= AGENT_MAX_BODY:
+                return self._json(413 if length > 0 else 400, {"message": "bad body"})
+            try:
+                body = json.loads(self.rfile.read(length))
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                return self._json(400, {"message": "bad body"})
+            if body.get("version") != AGENT_PROTOCOL:
+                log.warning("agents: refused host %s: it speaks version %r, this dispatcher %d; "
+                            "update both to the same version", hid, body.get("version"), AGENT_PROTOCOL)
+                return self._json(409, {"message": f"this dispatcher speaks agent version {AGENT_PROTOCOL}, "
+                                                   f"the agent {body.get('version')!r}: update both to the "
+                                                   f"same version of the repository"})
+            self._json(200, agents.sync(hid, body))
+
+    srv = _QuietServer(("0.0.0.0", port or AGENT_PORT), Handler)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+    threading.Thread(target=srv.serve_forever, name="agents", daemon=True).start()
+    with open(crt, encoding="ascii") as f:
+        fp = cert_fingerprint(f.read())
+    log.info("agents: listening on port %d (HTTPS, certificate sha256 %s); hosts: %s",
+             srv.server_address[1], fp, ", ".join(agents.config()) or "none yet")
+    return srv
+
+
+# ---- the agent: runs on each other Docker host ---- #
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS to the dispatcher, trusting only the one certificate the agent was given."""
+
+    def __init__(self, host: str, port: int, pin: str, timeout: float):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.check_hostname = False        # the pin below replaces CA and host-name checks
+        ctx.verify_mode = ssl.CERT_NONE
+        super().__init__(host, port, timeout=timeout, context=ctx)
+        self.pin = pin
+
+    def connect(self):
+        super().connect()
+        der = self.sock.getpeercert(binary_form=True)
+        if not der or not hmac.compare_digest(hashlib.sha256(der).hexdigest(), self.pin):
+            self.sock.close()
+            raise ssl.SSLError("the dispatcher's certificate is not the one in AGENT_CERT_FILE")
+
+
+def agent_sync(url: str, host: str, key: str, pin: str, report: dict, timeout: float = 20) -> dict:
+    u = urlsplit(url)
+    conn = PinnedHTTPSConnection(u.hostname, u.port or 443, pin, timeout)
+    try:
+        conn.request("POST", AGENT_SYNC_PATH, json.dumps(report),
+                     {"Content-Type": "application/json", "Authorization": f"Bearer {key}", "X-LDR-Host": host})
+        r = conn.getresponse()
+        raw = r.read(4 * 1024 * 1024)
+        if r.status != 200:
+            try:
+                why = str(json.loads(raw).get("message") or "")[:300]
+            except (ValueError, AttributeError):
+                why = ""
+            raise RuntimeError(f"the dispatcher answered HTTP {r.status}" + (f": {why}" if why else ""))
+        out = json.loads(raw)
+        if not isinstance(out, dict):
+            raise ValueError("unexpected answer")
+        return out
+    finally:
+        conn.close()
+
+
+class AgentState:
+    def __init__(self, now: float | None = None):
+        self.results: list[dict] = []       # start results not reported yet
+        self.removed: list[dict] = []       # containers removed here, not reported yet
+        self.confirmed_at: dict[str, float] = {}   # repo -> when (this clock) last confirmed private
+        self.revoked: set[str] = set()
+        self.sync_seconds = AGENT_SYNC_SECONDS
+        self.fail_closed = WATCHDOG_FAIL_CLOSED_SECONDS
+        self.last_ok = now or time.time()
+        self.last_warning = 0.0
+
+
+def agent_verdict(view: dict, state: AgentState, now: float) -> str | None:
+    """Reason to kill this runner, or None. A runner's repo must have been confirmed
+    private (by the dispatcher's watchdog, or when it was started) within fail_closed."""
+    repo = view["repo"]
+    if repo in state.revoked:
+        return "the dispatcher says the repo is not private"
+    seen = max(state.confirmed_at.get(repo, 0.0), view["created"])
+    if now - seen > state.fail_closed:
+        lost = " (no contact with the dispatcher)" if now - state.last_ok > state.fail_closed else ""
+        return f"repo not confirmed private for {int(now - seen)}s{lost}"
+    return None
+
+
+def run_agent_command(dk, sock_gid: int, cmd: dict, state: AgentState) -> None:
+    name = cmd.get("name") if isinstance(cmd, dict) else None
+    if not isinstance(name, str) or not RUNNER_NAME_RE.fullmatch(name):
+        return
+    if cmd.get("op") == "kill":
+        for c in our_containers(dk):
+            if c.name == name:
+                log.warning("killing runner %s (asked by the dispatcher)", name)
+                kill_container(c)
+                state.removed.append({"name": name})
+        return
+    if cmd.get("op") != "start":
+        return
+    owner, repo, rid, jit = (cmd.get(k) for k in ("owner", "repo", "runner_id", "jit"))
+    problem = None
+    if not (isinstance(repo, str) and REPO_RE.fullmatch(repo) and isinstance(owner, str)
+            and owner.lower() == repo.split("/", 1)[0].lower()):
+        problem = "bad repo"
+    elif not (isinstance(rid, str) and rid.isdigit()) or not (isinstance(jit, str) and 0 < len(jit) < 65536):
+        problem = "bad runner"
+    elif repo in state.revoked:
+        problem = "repo is not private"
+    limits, lim = {}, cmd.get("limits") if isinstance(cmd.get("limits"), dict) else {}
+    if isinstance(lim.get("mem_limit"), str) and (parse_memory(lim["mem_limit"]) or 0) >= MIN_RUNNER_MEMORY:
+        limits["mem_limit"] = lim["mem_limit"]
+    if isinstance(lim.get("nano_cpus"), int) and not isinstance(lim["nano_cpus"], bool) and lim["nano_cpus"] > 0:
+        limits["nano_cpus"] = lim["nano_cpus"]
+    if problem:
+        log.error("refusing to start runner %s: %s", name, problem)
+        state.results.append({"name": name, "ok": False, "error": problem})
+        return
+    try:
+        start_runner(dk, sock_gid, owner, repo, name, rid, jit, limits)
+    except Exception as e:
+        log.error("could not start runner %s for %s: %s", name, repo, e)
+        state.results.append({"name": name, "ok": False, "error": str(e)[:300]})
+        return
+    state.confirmed_at[repo] = max(state.confirmed_at.get(repo, 0.0), time.time())
+    state.results.append({"name": name, "ok": True})
+    log.info("started runner %s for %s", name, repo)
+
+
+def agent_step(dk, sock_gid: int, sync, state: AgentState) -> bool:
+    """One round on an agent: clean up, sync, run commands, enforce private-only.
+    True if commands were run (then sync again soon, to report them)."""
+    now = time.time()
+    containers = []
+    for c in our_containers(dk):
+        if c.status in ("exited", "dead") or (c.status == "created" and now - _label_float(
+                c.labels.get(L_CREATED)) >= 60):
+            log.info("removing finished runner %s (%s)", c.name, c.labels.get(L_REPO, ""))
+            kill_container(c)
+            state.removed.append({"name": c.name})
+        else:
+            containers.append(c)
+    try:
+        dk.images.get(RUNNER_IMAGE)
+        image = True
+    except Exception:
+        image = False
+    proxy = cache_proxy(dk) if CACHE_PROXY else None
+    report = {"version": AGENT_PROTOCOL, "containers": [container_view(c) for c in containers],
+              "cache_volumes": sorted(cache_volume_names(dk))[:5000], "image": image,
+              "proxy": proxy is not None, "gateway": bool(proxy and proxy["gateway"]),
+              "results": state.results, "removed": state.removed}
+    ran = False
+    try:
+        resp = sync(report)
+    except Exception as e:
+        if now - state.last_warning > 60:
+            log.warning("can't reach the dispatcher: %s", e)
+            state.last_warning = now
+        resp = None
+    if resp is not None:
+        now = time.time()
+        state.last_ok = now
+        state.results, state.removed = [], []
+        conf = resp.get("confirmed")
+        for repo, age in (conf.items() if isinstance(conf, dict) else ()):
+            if isinstance(repo, str) and isinstance(age, (int, float)) and not isinstance(age, bool) and age >= 0:
+                state.confirmed_at[repo] = max(state.confirmed_at.get(repo, 0.0), now - age)
+        rev = resp.get("revoked")
+        state.revoked = {r for r in (rev if isinstance(rev, list) else []) if isinstance(r, str)}
+        sec = resp.get("sync_seconds")
+        if isinstance(sec, int) and 1 <= sec <= 60:
+            state.sync_seconds = sec
+        fc = resp.get("fail_closed_seconds")
+        if isinstance(fc, int) and 30 <= fc:
+            state.fail_closed = min(WATCHDOG_FAIL_CLOSED_SECONDS, fc)
+        cmds = resp.get("commands")
+        for cmd in (cmds[:100] if isinstance(cmds, list) else []):
+            ran = True
+            run_agent_command(dk, sock_gid, cmd, state)
+        try:
+            AGENT_HEARTBEAT_FILE.write_text(str(now), encoding="ascii")
+        except OSError:
+            pass
+    # Private-only on this host, also when the dispatcher can't be reached.
+    for c in our_containers(dk, all_=False):
+        reason = agent_verdict(container_view(c), state, time.time())
+        if reason:
+            log.critical("WATCHDOG: killing runner %s (%s): %s", c.name, c.labels.get(L_REPO, ""), reason)
+            kill_container(c)
+            state.removed.append({"name": c.name})
+    return ran
+
+
+def run_agent() -> int:
+    """`dispatcher.py agent`: run runners on this Docker host for the dispatcher at DISPATCHER_URL."""
+    problems = []
+    if not HOST_ID_RE.fullmatch(HOST_NAME) or HOST_NAME == "local":
+        problems.append("set HOST_NAME to this host's id, as added on the dispatcher with add-host")
+    u = urlsplit(DISPATCHER_URL)
+    if u.scheme != "https" or not u.hostname:
+        problems.append("set DISPATCHER_URL to https://<dispatcher machine>:<AGENT_PORT>")
+    try:
+        key = AGENT_KEY_FILE.read_text(encoding="utf-8-sig").strip()
+    except OSError as e:
+        key = ""
+        problems.append(f"can't read the agent key {AGENT_KEY_FILE}: {e}")
+    try:
+        pin = cert_fingerprint(AGENT_CERT_FILE.read_text(encoding="ascii"))
+    except (OSError, ValueError) as e:
+        pin = ""
+        problems.append(f"can't read the dispatcher certificate {AGENT_CERT_FILE}: {e}")
+    if key == "" and not problems:
+        problems.append(f"the agent key {AGENT_KEY_FILE} is empty")
+    for p in problems:
+        log.critical("agent: %s", p)
+    if problems:
+        return 2
+    dk = docker.from_env()
+    sock_gid = os.stat(DOCKER_SOCK).st_gid
+    try:
+        dk.images.get(RUNNER_IMAGE)
+    except docker.errors.ImageNotFound:
+        log.critical("runner image %s not found; run: docker compose -f docker-compose.agent.yml "
+                     "--profile build-only build", RUNNER_IMAGE)
+        return 1
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    state = AgentState()
+    log.info("agent %s: syncing with %s (certificate sha256 %s); fail-closed after %ss",
+             HOST_NAME, DISPATCHER_URL, pin, WATCHDOG_FAIL_CLOSED_SECONDS)
+    sync = lambda report: agent_sync(DISPATCHER_URL, HOST_NAME, key, pin, report)
+    while not stop.is_set():
+        try:
+            ran = agent_step(dk, sock_gid, sync, state)
+        except Exception as e:
+            log.exception("agent round failed: %s", e)
+            ran = False
+        stop.wait(0.5 if ran else state.sync_seconds)
+    log.info("stopping; running jobs are left to finish")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # Watchdog: stop runners of repos that are no longer private
 # --------------------------------------------------------------------------- #
 def watchdog_verdict(gh: "GitHub | None", full: str, first_fail: dict, now: float) -> str | None:
@@ -628,7 +1336,9 @@ def watchdog_verdict(gh: "GitHub | None", full: str, first_fail: dict, now: floa
         return None
 
 
-def watchdog(tokens: dict[str, str], stop: threading.Event) -> None:
+def watchdog(tokens: dict[str, str], stop: threading.Event, agents: "Agents | None" = None) -> None:
+    """Every WATCHDOG_SECONDS: check each repo with a live runner, on any host. Runners
+    of a repo that isn't private are killed; on other hosts through their agent."""
     dk = docker.from_env()
     ghs = {o: GitHub(o, t) for o, t in tokens.items()}
     first_fail: dict[str, float] = {}
@@ -640,21 +1350,33 @@ def watchdog(tokens: dict[str, str], stop: threading.Event) -> None:
         except Exception as e:
             log.error("watchdog: docker list failed: %s", e)
             continue
-        by_repo = defaultdict(list)
+        by_repo = defaultdict(list)   # repo -> [(None, local container) | (host id, reported view)]
         for c in conts:
-            by_repo[c.labels.get(L_REPO, "")].append(c)
+            by_repo[c.labels.get(L_REPO, "")].append((None, c))
+        for hid, v in (agents.running() if agents else []):
+            by_repo[v["repo"]].append((hid, v))
         for full, cs in by_repo.items():
-            owner = cs[0].labels.get(L_OWNER, "")
+            hid0, first = cs[0]
+            owner = first["owner"] if hid0 else first.labels.get(L_OWNER, "")
             gh = ghs.get(owner)
             reason = watchdog_verdict(gh, full, first_fail, time.time())
             if reason:
+                if agents:
+                    agents.revoke(full)
                 log.critical("WATCHDOG: killing %d runner(s) for %s: %s", len(cs), full, reason)
                 add_event("critical", full, f"watchdog killed {len(cs)} runner(s): {reason}")
-                for c in cs:
-                    kill_container(c)
-                    if gh and c.labels.get(L_RUNNER_ID):
-                        gh.delete_runner(full, c.labels[L_RUNNER_ID])
+                for hid, c in cs:
+                    if hid:
+                        agents.queue_kill(hid, c["name"])
+                        rid = c["runner_id"]
+                    else:
+                        kill_container(c)
+                        rid = c.labels.get(L_RUNNER_ID)
+                    if gh and rid:
+                        gh.delete_runner(full, rid)
                 first_fail.pop(full, None)
+            elif agents and full not in first_fail:
+                agents.confirm(full)      # verified private just now: tells the agents
         for k in list(first_fail):
             if k not in by_repo:
                 first_fail.pop(k)
@@ -678,6 +1400,7 @@ class Dispatcher:
         self.prev_local: dict[int, dict] = {}
         self.recent: deque = deque(maxlen=30)
         self.pending_deletes: deque = deque()  # (owner, repo, runner_id) from dashboard kills
+        self.agents = Agents()                 # the other Docker hosts
         self.snapshot: dict = {"generated_at": 0, "repos": [], "containers": [], "recent": [],
                                "events": [], "served": {}, "rate": {}, "max_runners": max_runners(),
                                "poll_seconds": POLL_SECONDS}
@@ -719,8 +1442,25 @@ class Dispatcher:
         self.last_refresh = time.time()
 
     # ---- cleanup -------------------------------------------------------- #
+    def runner_idle(self, gh: GitHub, full: str, rid, name: str, hold: bool) -> bool:
+        """True if GitHub says this runner has no job (or is gone)."""
+        try:
+            r = gh._req("GET", f"/repos/{full}/actions/runners/{rid}")
+            if r.status_code == 404 or (r.ok and not r.json().get("busy")):
+                log.info("runner %s idle%s, removing", name,
+                         " while paused" if hold else f" for >{IDLE_TIMEOUT_SECONDS}s")
+                return True
+        except RateLimited:
+            pass
+        except Exception as e:
+            log.warning("idle check for %s failed: %s", name, e)
+        return False
+
     def reap(self) -> None:
         hold = paused()
+        self.agents.expire()
+        while self.agents.to_delete:
+            self.pending_deletes.append(self.agents.to_delete.popleft())
         while self.pending_deletes:
             owner, full, rid = self.pending_deletes.popleft()
             gh = self.ghs.get(owner)
@@ -739,17 +1479,18 @@ class Dispatcher:
                     gh.delete_runner(full, rid)
             elif gh and rid and now - float(c.labels.get(L_CREATED, now)) > (
                     PAUSED_IDLE_SECONDS if hold else IDLE_TIMEOUT_SECONDS):
-                try:
-                    r = gh._req("GET", f"/repos/{full}/actions/runners/{rid}")
-                    if r.status_code == 404 or (r.ok and not r.json().get("busy")):
-                        log.info("runner %s idle%s, removing", c.name,
-                                 " while paused" if hold else f" for >{IDLE_TIMEOUT_SECONDS}s")
-                        kill_container(c)
-                        gh.delete_runner(full, rid)
-                except RateLimited:
-                    pass
-                except Exception as e:
-                    log.warning("idle check for %s failed: %s", c.name, e)
+                if self.runner_idle(gh, full, rid, c.name, hold):
+                    kill_container(c)
+                    gh.delete_runner(full, rid)
+        # Runners on other hosts: the agent removes finished ones itself; idle ones are
+        # found here (only the dispatcher has the GitHub tokens) and killed through it.
+        for hid, x in self.agents.running(now):
+            gh = self.ghs.get(x["owner"])
+            if gh and x["runner_id"] and now - x["created"] > (
+                    PAUSED_IDLE_SECONDS if hold else IDLE_TIMEOUT_SECONDS):
+                if self.runner_idle(gh, x["repo"], x["runner_id"], x["name"], hold):
+                    self.agents.queue_kill(hid, x["name"])
+                    gh.delete_runner(x["repo"], x["runner_id"])
 
     # ---- per repo ------------------------------------------------------- #
     def scan_repo(self, gh: GitHub, full: str) -> list[dict]:
@@ -770,6 +1511,8 @@ class Dispatcher:
         return jobs
 
     def handle_repo(self, gh: GitHub, full: str, active: int) -> int:
+        """Start runners for this repo's queued jobs, on any host with a free slot.
+        `active`: runners on this machine; returns how many were started on it."""
         jobs = self.scan_repo(gh, full)
         self.repo_state[full] = {"owner": gh.owner, "jobs": jobs, "updated": time.time()}
         queued = sorted((j for j in jobs if j["local"] and j["status"] == "queued"),
@@ -778,8 +1521,11 @@ class Dispatcher:
             return 0
         runners = gh.get(f"/repos/{full}/actions/runners", {"per_page": 100}).get("runners", [])
         ours = [r for r in runners if r["name"].startswith(f"{NAME_PREFIX}-")]
+        # Runners on any host count; those on a host that went offline don't, so their
+        # registrations are deleted and the jobs start elsewhere.
         live_ids = {c.labels.get(L_RUNNER_ID) for c in our_containers(self.dk)
                     if c.labels.get(L_REPO) == full}
+        live_ids |= self.agents.live_runner_ids(full)
         for r in ours:  # registrations whose container is gone
             if str(r["id"]) not in live_ids and not r.get("busy"):
                 log.info("deleting orphan runner registration %s on %s", r["name"], full)
@@ -789,23 +1535,45 @@ class Dispatcher:
             for j in queued:
                 j["phase"] = "paused"
             return 0
-        limit = max_runners()
-        need = min(len(queued) - idle, limit - active)
-        spawned = 0
-        for _ in range(max(0, need)):
-            if not self.spawn(gh, full):
+        spawned = local = 0
+        for _ in range(max(0, len(queued) - idle)):
+            host = self.pick_host(full, active + local)
+            if host is None:
+                break
+            if not self.spawn(gh, full, host):
                 break
             spawned += 1
+            local += host == HOST_NAME
         for i, j in enumerate(queued):
             j["phase"] = "runner starting" if i < idle + spawned else "waiting for free slot"
         if len(queued) - idle > spawned:
-            log.info("%s: %d job(s) waiting (max %d concurrent runners)",
-                     full, len(queued) - idle - spawned, limit)
-        return spawned
+            log.info("%s: %d job(s) waiting for a free runner slot", full, len(queued) - idle - spawned)
+        return local
 
-    def spawn(self, gh: GitHub, full: str) -> bool:
+    def pick_host(self, full: str, local_active: int) -> str | None:
+        """Host for one more runner of repo `full`, or None if every host is full.
+        `local_active`: runners on this machine. Hosts that already hold the repo's
+        download cache come first, then the one with the most free slots."""
+        cands = []
+        free = max_runners() - local_active
+        if free > 0:
+            cands.append((HOST_NAME, free, None))
+        for v in self.agents.views():
+            if v["online"] and not v["drain"] and v["image"] and v["max_runners"] > v["busy_slots"]:
+                cands.append((v["id"], v["max_runners"] - v["busy_slots"], v["cache_volumes"]))
+        if len(cands) <= 1:
+            return cands[0][0] if cands else None
+        local_vols = cache_volume_names(self.dk) if CACHE_VOLUMES else set()
+        return max(cands, key=lambda c: (CACHE_VOLUMES and has_cache(local_vols if c[2] is None else c[2], full),
+                                         c[1], c[0] == HOST_NAME))[0]
+
+    def spawn(self, gh: GitHub, full: str, host: str | None = None) -> bool:
+        """Register a JIT runner for repo `full` and start it on `host` (default: this
+        machine). On another host, the agent there starts it at its next sync."""
+        host = host or HOST_NAME
         code, live = gh.repo_fresh(full)
         if code != 200 or not is_private(live):
+            self.agents.revoke(full)
             log.critical("PRIVATE-ONLY: refusing runner for %s (HTTP %s, visibility=%r)",
                          full, code, (live or {}).get("visibility"))
             add_event("critical", full, f"refused runner: repo is not private (HTTP {code}, "
@@ -819,40 +1587,19 @@ class Dispatcher:
             "labels": RUNNER_LABELS, "work_folder": "_work",
         })
         rid = resp["runner"]["id"]
-        kwargs = runner_limits()
-        labels = {L_APP: NAME_PREFIX, L_OWNER: gh.owner, L_REPO: full,
-                  L_RUNNER_ID: str(rid), L_CREATED: str(time.time())}
-        volumes = {DOCKER_SOCK: {"bind": DOCKER_SOCK, "mode": "rw"}}
-        if CACHE_VOLUMES:
-            slot = free_cache_slot(our_containers(self.dk), full)
-            labels[L_CACHE_SLOT] = str(slot)
-            for vol, path in CACHE_MOUNTS.items():
-                volumes[cache_volume(full, vol, slot)] = {"bind": path, "mode": "rw"}
-        environment = {"JIT_CONFIG": resp["encoded_jit_config"]}
-        proxy = cache_proxy(self.dk) if CACHE_PROXY else None
-        if proxy:
-            environment["LDR_PROXY"] = proxy["url"]
-            volumes[CACHE_PROXY_CERT_VOLUME] = {"bind": CACHE_PROXY_CERT_DIR, "mode": "ro"}
-            if proxy["gateway"]:
-                # The entrypoint waits for this route before the job starts.
-                environment["LDR_GATEWAY"] = proxy["ip"]
-        elif CACHE_PROXY:
-            log.warning("caching proxy %s is not running: %s runs without it",
-                        CACHE_PROXY_CONTAINER, name)
+        self.agents.confirm(full)  # verified private just now
+        if host != HOST_NAME:
+            self.agents.queue_start(host, {"op": "start", "name": name, "owner": gh.owner, "repo": full,
+                                           "runner_id": str(rid), "jit": resp["encoded_jit_config"],
+                                           "limits": runner_limits()})
+            log.info("asked host %s to start runner %s for %s", host, name, full)
+            return True
         try:
-            runner = self.dk.containers.run(
-                RUNNER_IMAGE, detach=True, name=name,
-                environment=environment,
-                labels=labels,
-                volumes=volumes,
-                group_add=[str(self.sock_gid)],
-                **kwargs,
-            )
+            start_runner(self.dk, self.sock_gid, gh.owner, full, name, rid,
+                         resp["encoded_jit_config"], runner_limits())
         except Exception:
             gh.delete_runner(full, rid)
             raise
-        if proxy and proxy["gateway"]:
-            route_via_gateway(self.dk, runner, proxy)
         log.info("started runner %s for %s", name, full)
         return True
 
@@ -886,9 +1633,20 @@ class Dispatcher:
         try:
             for c in our_containers(self.dk):
                 containers.append({"name": c.name, "repo": c.labels.get(L_REPO), "status": c.status,
-                                   "created": float(c.labels.get(L_CREATED, 0) or 0)})
+                                   "created": float(c.labels.get(L_CREATED, 0) or 0), "host": HOST_NAME})
         except Exception as e:
             log.warning("dashboard: docker list failed: %s", e)
+        local_running = sum(1 for c in containers if c["status"] == "running")
+        proxy = cache_proxy(self.dk) if CACHE_PROXY else None
+        hosts = [{"id": HOST_NAME, "local": True, "online": True, "last_seen": time.time(),
+                  "max_runners": max_runners(), "drain": False, "running": local_running, "pending": 0,
+                  "image": True, "proxy": proxy is not None, "gateway": bool(proxy and proxy["gateway"])}]
+        for v in self.agents.views():
+            hosts.append({k: v[k] for k in ("id", "local", "online", "last_seen", "max_runners", "drain",
+                                            "running", "pending", "image", "proxy", "gateway")})
+            for x in v["containers"]:
+                containers.append({"name": x["name"], "repo": x["repo"], "status": x["status"],
+                                   "created": x["created"], "host": v["id"], "online": v["online"]})
         repos = [{"repo": full, "owner": st["owner"], "updated": st["updated"], "jobs": st["jobs"]}
                  for full, st in sorted(self.repo_state.items()) if st["jobs"]]
         self.snapshot = {
@@ -896,6 +1654,9 @@ class Dispatcher:
             "cycle_seconds": round(cycle_seconds, 2),
             "poll_seconds": POLL_SECONDS,
             "max_runners": max_runners(),
+            "capacity": sum(h["max_runners"] for h in hosts if h["online"] and not h["drain"]),
+            "host_name": HOST_NAME,
+            "hosts": hosts,
             "paused": paused(),
             "labels": RUNNER_LABELS,
             "required_label": REQUIRED_LABEL,
@@ -1551,7 +2312,8 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
     # JSON POST endpoints -> allowed while the user still has to replace a temporary password?
     JSON_POSTS = {"/api/kill": False, "/api/password": True, "/api/totp/start": False,
                   "/api/totp/enable": False, "/api/totp/disable": False, "/api/users": False,
-                  "/api/settings": False, "/api/cache/settings": False, "/api/cache/cleanup": False}
+                  "/api/settings": False, "/api/hosts": False, "/api/cache/settings": False,
+                  "/api/cache/cleanup": False}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # keep dispatcher logs clean
@@ -1654,6 +2416,11 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                     return self._json(403, {"message": "Only owners can change settings."})
                 code, out = update_settings(user, body)
                 return self._json(code, out)
+            if path == "/api/hosts":
+                if u["role"] != "owner":
+                    return self._json(403, {"message": "Only owners can change hosts."})
+                code, out = update_host(user, body)
+                return self._json(code, out)
             if path in ("/api/cache/settings", "/api/cache/cleanup"):
                 if u["role"] != "owner":
                     return self._json(403, {"message": "Only owners can change the cache."})
@@ -1661,6 +2428,8 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                 return self._json(code, out)
             try:
                 code, msg = force_kill_runner(dk(), arg("container"), d.pending_deletes, user)
+                if code == 404:   # not on this machine: maybe on another host
+                    code, msg = d.agents.force_kill(arg("container"), d.pending_deletes, user)
             except Exception as e:
                 log.exception("dashboard kill failed")
                 code, msg = 500, f"kill failed: {e}"
@@ -1829,14 +2598,71 @@ def users_cli(cmd: str, args: list[str]) -> int:
 USER_COMMANDS = ("add-user", "remove-user", "set-role", "enable-totp", "disable-totp", "list-users")
 
 
+def hosts_cli(cmd: str, args: list[str]) -> int:
+    """Manage the other Docker hosts in AGENTS_FILE (changes apply without a restart):
+      add-host <id> [max-runners]  add a host, or give an existing one a new key; prints
+                                   the key once (default limit: 2 runners)
+      remove-host <id>             forget a host: it gets no more work, its agent is refused
+      list-hosts                   show hosts, limits and the certificate fingerprint"""
+    hosts = load_agents_config()
+    if cmd == "list-hosts":
+        for hid, h in hosts.items():
+            print(f"{hid}	max {h['max_runners']} runners" + ("	draining" if h["drain"] else ""))
+        if not hosts:
+            print(f"no other hosts in {AGENTS_FILE}")
+        crt = AGENT_TLS_DIR / "agent-tls.crt"
+        if crt.exists():
+            print(f"dispatcher certificate sha256: {cert_fingerprint(crt.read_text(encoding='ascii'))}")
+        return 0
+    hid = (args[0] if args else input("Host id: ")).strip().lower()
+    if not HOST_ID_RE.fullmatch(hid) or hid in (HOST_NAME, "local"):
+        print(f"Host id: lowercase letters, digits and -, max 32, not {HOST_NAME!r} (this machine).",
+              file=sys.stderr)
+        return 2
+    if cmd == "remove-host":
+        if hid not in hosts:
+            print(f"No host {hid} in {AGENTS_FILE}.", file=sys.stderr)
+            return 1
+        del hosts[hid]
+        save_agents_config(hosts)
+        print(f"Removed {hid}. Its agent is refused from now on; its runners stop within "
+              f"{WATCHDOG_FAIL_CLOSED_SECONDS}s.")
+        return 0
+    try:
+        limit = _norm_max_runners(int(args[1])) if len(args) > 1 else hosts.get(hid, {}).get("max_runners", 2)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    existed = hid in hosts
+    key = secrets.token_urlsafe(32)
+    hosts[hid] = {"key_sha256": key_hash(key), "max_runners": limit, "drain": hosts.get(hid, {}).get("drain", False)}
+    save_agents_config(hosts)
+    crt, _ = ensure_agent_tls()
+    print(f"{'New key for' if existed else 'Added'} host {hid} (max {limit} runners). On {hid}:")
+    print(f"  1. Save this key as secrets/agent/agent.key (shown only now):\n       {key}")
+    print(f"  2. Copy this machine's secrets/dashboard/{crt.name} to secrets/agent/dispatcher.crt")
+    print(f"     (sha256 {cert_fingerprint(crt.read_text(encoding='ascii'))})")
+    print(f"  3. In its .env: HOST_NAME={hid} and DISPATCHER_URL=https://<this machine>:{AGENT_PORT or 8443}")
+    print("  See docs/multi-machine-setup.md.")
+    return 0
+
+
+HOST_COMMANDS = ("add-host", "remove-host", "list-hosts")
+
+
 def main() -> None:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(),
                         format="%(asctime)s %(levelname)-8s %(message)s")
     if len(sys.argv) > 1 and sys.argv[1] in USER_COMMANDS:
         sys.exit(users_cli(sys.argv[1], sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] in HOST_COMMANDS:
+        sys.exit(hosts_cli(sys.argv[1], sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "agent":
+        private_rule_self_test()
+        sys.exit(run_agent())
     private_rule_self_test()
-    log.info("labels=%s required=%s max_runners=%d memory=%s cpus=%s image=%s",
-             RUNNER_LABELS, REQUIRED_LABEL, max_runners(), setting("runner_memory") or "no limit",
+    log.info("host=%s labels=%s required=%s max_runners=%d memory=%s cpus=%s image=%s",
+             HOST_NAME, RUNNER_LABELS, REQUIRED_LABEL, max_runners(), setting("runner_memory") or "no limit",
              setting("runner_cpus") or "no limit", RUNNER_IMAGE)
     tokens = load_tokens()
     d = Dispatcher(tokens)
@@ -1845,15 +2671,19 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
 
-    wd = threading.Thread(target=watchdog, args=(tokens, stop), name="watchdog", daemon=True)
+    wd = threading.Thread(target=watchdog, args=(tokens, stop, d.agents), name="watchdog", daemon=True)
     wd.start()
     serve_dashboard(d, wd)
+    if AGENT_PORT:
+        serve_agents(d)
 
     while not stop.is_set():
         if not wd.is_alive():
             log.critical("watchdog died; killing all runners and exiting (fail closed)")
             for c in our_containers(d.dk, all_=False):
                 kill_container(c)
+            if d.agents.kill_all():  # give the agents time to fetch the kills
+                time.sleep(AGENT_SYNC_SECONDS * 2 + 1)
             sys.exit(3)
         try:
             d.cycle()

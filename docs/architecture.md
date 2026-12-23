@@ -58,16 +58,18 @@ The dashboard port is published on `127.0.0.1` only (R-SEC-8).
 
 | Path | What it is |
 |---|---|
-| `dispatcher/dispatcher.py` | The whole dispatcher: GitHub client, dispatch loop, watchdog, dashboard server, sign-in, user commands. |
+| `dispatcher/dispatcher.py` | The whole dispatcher: GitHub client, dispatch loop, watchdog, dashboard server, sign-in, user and host commands, and the agent for other Docker hosts (`dispatcher.py agent`). |
 | `dispatcher/web/index.html` | The dashboard: one static page with inline CSS and JS that polls `/api/status`. |
 | `dispatcher/web/cache.html` | The cache management page, built the same way. |
 | `dispatcher/web/login.html` | The sign-in page; the server fills in its message. |
-| `dispatcher/tests/test_dispatcher.py` | Unit tests; GitHub and Docker are faked. |
+| `dispatcher/tests/test_dispatcher.py`, `test_hosts.py` | Unit tests; GitHub and Docker are faked. `test_hosts.py` covers other hosts, the agent and its HTTPS connection. |
 | `runner/Dockerfile`, `runner/entrypoint.sh` | The runner image: `actions-runner` plus docker compose, JDK 21 and the Android SDK in `/opt/android-sdk`; the entrypoint starts `run.sh --jitconfig`. |
 | `proxy/` | The caching proxy image: Squid with OpenSSL, its config, an entrypoint that creates its CA and sets up the gateway rules, the store-ID helper for GitHub release assets, and the cache manager (`cache_manager.py`: statistics, hourly clean-up, settings, API). |
 | `docker-compose.yml` | The dispatcher, the caching proxy, the Docker Hub mirror (`registry:3`), and the build-only runner image. |
+| `docker-compose.agent.yml`, `deploy-agent.cmd` | For another Docker host: the agent, its own caching proxy and mirror, and the runner image. |
 | `secrets/tokens/<owner>.txt` | Fine-grained GitHub tokens, one per owner (git-ignored). |
-| `secrets/dashboard/` | `users.txt` and `jwt.key` (git-ignored, created at runtime). |
+| `secrets/dashboard/` | `users.txt`, `jwt.key`, `settings.json`, `agents.json` and the agents' certificate (git-ignored, created at runtime). |
+| `secrets/agent/` | On another Docker host: `agent.key` and `dispatcher.crt` (git-ignored). |
 
 ## 3. Dispatcher process
 
@@ -78,6 +80,7 @@ One process with three kinds of threads:
 | Main loop (`Dispatcher.cycle`) | refresh repo list → reap → poll due repos → spawn runners → track finished jobs → build dashboard snapshot | every `POLL_SECONDS` |
 | Watchdog (`watchdog`) | re-checks visibility of repos with live runners; kills runners on failure | every `WATCHDOG_SECONDS` |
 | Dashboard (`ThreadingHTTPServer`) | serves pages and the JSON API; one thread per request | on request |
+| Agents (`serve_agents`, only with `AGENT_PORT`) | HTTPS sync with the agents on other Docker hosts; one thread per request | each agent every `AGENT_SYNC_SECONDS` |
 
 Each thread has its own `GitHub` clients and Docker client; they share no HTTP
 sessions. They exchange data through a few thread-safe hand-offs:
@@ -87,6 +90,8 @@ sessions. They exchange data through a few thread-safe hand-offs:
 - `EVENTS`: a bounded deque of security events (`appendleft` is thread-safe).
 - `Dispatcher.pending_deletes`: the dashboard queues the runner registrations
   of force-killed containers; the main loop deletes them on GitHub.
+- `Dispatcher.agents` (`Agents`, behind a lock): what each other host last reported,
+  the commands waiting for it, and when each repo was last confirmed private.
 
 If the watchdog thread dies, the main loop kills every runner and exits with
 code 3 (R-PRIV-5).
@@ -171,7 +176,8 @@ sequenceDiagram
 
 Every `WATCHDOG_SECONDS` the watchdog:
 
-1. Lists live runner containers and groups them by repo.
+1. Lists live runner containers, on this machine and as the other hosts' agents last
+   reported them, and groups them by repo.
 2. Checks each repo with a conditional `GET /repos/{r}`. GitHub evaluates the
    ETag against the live repo, and a 304 costs no rate limit.
 3. Decides with `watchdog_verdict`:
@@ -180,7 +186,38 @@ Every `WATCHDOG_SECONDS` the watchdog:
    - Errors: keep them for up to `WATCHDOG_FAIL_CLOSED_SECONDS`, then kill them.
 
    Killing a repo's runners also deletes their registrations and logs a critical
-   security event (R-PRIV-4).
+   security event (R-PRIV-4). Runners on other hosts are killed by their agent at its
+   next sync; a repo that passes is confirmed to the agents.
+
+### 3.5 Other Docker hosts
+
+The dispatcher can start runners on other Docker hosts, each running an agent
+(`dispatcher.py agent`, from `docker-compose.agent.yml`). Setup:
+[multi-machine-setup.md](multi-machine-setup.md); design:
+[multi-machine-plan.md](multi-machine-plan.md).
+
+- **Choosing a host** (`Dispatcher.pick_host`): any host with a free slot (this
+  machine: the `max_runners` setting; others: their limit in `agents.json`, minus
+  running and starting runners), skipping offline, drained and imageless hosts. A host
+  holding the repo's cache volumes comes first, then the one with the most free slots.
+- **Starting** (`spawn`): the dispatcher checks the repo is private and registers the
+  JIT runner, as for this machine, then queues a start command for that host. The agent
+  runs `start_runner`, the same function the dispatcher uses here, so cache slots, the
+  caching proxy and the gateway are resolved on the host that runs the runner.
+- **Sync** (`POST /agent/v1/sync`, HTTPS, every `AGENT_SYNC_SECONDS`): the agent sends
+  its runner containers, cache volume names, health, start results and removed
+  runners. It gets its commands (start, kill), and for each of its repos how long ago
+  it was confirmed private, and which are revoked.
+- **Confirmation**: a start not seen in a report within `START_CONFIRM_SECONDS` is
+  given up: its registration is deleted, so the job starts elsewhere.
+- **Offline hosts** (no sync for `AGENT_OFFLINE_SECONDS`) get no work, and their
+  runners don't count, so idle registrations are deleted as orphans.
+- **The agent's own watchdog** kills a runner whose repo is revoked, or hasn't been
+  confirmed private for `WATCHDOG_FAIL_CLOSED_SECONDS`, also when the dispatcher can't
+  be reached.
+- **Security**: the agent pins the dispatcher's self-signed certificate
+  (`agent-tls.crt`); each host has its own key, stored as a SHA-256 hash in
+  `agents.json`. The agent has no GitHub tokens.
 
 ## 4. Dashboard
 
@@ -328,6 +365,9 @@ cookie.
 | Users | `secrets/dashboard/users.txt`, mounted read-write | `name:scrypt$N$r$p$salt$hash[:totp=BASE32][:role=owner][:change=1]`, one line per user. scrypt N=2^14, r=8, p=1, a 16-byte salt, a 32-byte key. |
 | Token signing key | `secrets/dashboard/jwt.key` | Base64 of 32 random bytes. |
 | Runner setting overrides | `secrets/dashboard/settings.json` | Only the settings changed in the dashboard; the rest use `.env`. |
+| Other Docker hosts | `secrets/dashboard/agents.json` | Per host: SHA-256 of its key, max runners, drain. Written by `add-host` and the dashboard. |
+| Agents' TLS certificate and key | `secrets/dashboard/agent-tls.crt`, `agent-tls.key` | Self-signed, made on first start, valid 10 years. Agents pin the certificate. |
+| On an agent host | `secrets/agent/agent.key`, `dispatcher.crt`, mounted read-only | Its key and the pinned certificate. |
 | Repo list, job state, ETag cache, recent jobs | dispatcher memory | Rebuilt after a restart. |
 | Security events | memory, the last 50 | Also written to the dispatcher log. |
 | Download caches of repo *r*, runner slot *n* | Docker volumes `<CACHE_VOLUME_PREFIX>-<owner>_<repo>-<part>-<n>` on `~/.gradle`, `~/_work/_tool`, `~/.cache`, `~/.npm`, `~/.m2`, `/opt/android-sdk` | Persist between jobs. A runner takes the lowest slot no other container of its repo holds (label `gh-dispatcher.cache-slot`), so two live runners never share one, and repos never share caches. |

@@ -17,8 +17,13 @@ services:
       # The caching proxy's API (a Unix socket, so no network port): cache management page.
       - proxy-api:/run/ldr-cache
     # Dashboard: published on localhost only, and needs a sign-in.
+    # Agents on other Docker hosts (AGENT_PORT=8443 turns it on): HTTPS with a pinned
+    # certificate and a key per host. Set AGENT_PUBLISH to this machine's LAN address
+    # (or 0.0.0.0 behind a firewall rule for the private network); see
+    # docs/multi-machine-setup.md.
     ports:
       - "127.0.0.1:${DASHBOARD_PORT:-8080}:${DASHBOARD_PORT:-8080}"
+      - "${AGENT_PUBLISH:-127.0.0.1}:8443:8443"
     healthcheck:
       test: ["CMD", "python", "-c", "import os,urllib.request; urllib.request.urlopen('http://localhost:%s/healthz' % os.environ.get('DASHBOARD_PORT','8080'), timeout=5)"]
       interval: 60s
