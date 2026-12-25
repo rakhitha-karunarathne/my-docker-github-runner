@@ -22,3 +22,16 @@ jobs:
       - name: Cache manager unit tests
         working-directory: proxy
         run: python -m unittest discover -s tests -t . -v
+  arm64-images:
+    # The images must keep building on ARM64 hosts, which have no Android SDK.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t dispatcher dispatcher
+      - run: docker build -t proxy proxy
+      - run: docker build -t runner runner
+      - run: docker build --build-arg BASE=runner -t runner-frontend images/frontend
+      - run: docker build --build-arg BASE=runner -t runner-backend images/backend
+      - name: Tools in the runner image
+        run: docker run --rm --entrypoint bash runner -c 'java -version && docker --version && docker compose version && "$JAVA_HOME/bin/javac" -version'

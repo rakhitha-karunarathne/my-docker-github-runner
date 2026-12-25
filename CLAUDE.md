@@ -1,9 +1,9 @@
 # CLAUDE.md
 
 Local Docker-based GitHub Actions runner system for private repos: a Python dispatcher
-(`dispatcher/dispatcher.py`, tests in `dispatcher/tests/`) that starts ephemeral JIT runner
-containers (`runner/`), a Squid caching proxy (`proxy/`), a Docker Hub registry mirror,
-`docker-compose.yml`, `deploy.cmd`, and docs in `README.md` and `docs/`.
+(`dispatcher/dispatcher.py`, tests in `dispatcher/tests/`) that has an agent on each Docker host
+(`dispatcher.py agent`) start ephemeral JIT runner containers (`runner/`), a Squid caching proxy (`proxy/`), a Docker Hub registry mirror,
+`docker-compose.yml` (profiles `dispatcher` and `agent`), `deploy.cmd` and `deploy.sh`, and docs in `README.md` and `docs/`.
 
 ## graphify
 

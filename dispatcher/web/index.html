@@ -111,6 +111,18 @@
   .setinfo { margin-top: 2px; font-size: 12px; }
   .tempbox { margin-top: 14px; border: 1px solid var(--amber); background: var(--amber-bg); border-radius: 8px; padding: 10px; }
   label.toggle { font-size: 13px; color: var(--muted); user-select: none; cursor: pointer; }
+  .warnv { color: var(--red); font-weight: 600; }
+  .hactions { white-space: nowrap; }
+  #hostLog { max-height: 45vh; overflow: auto; background: var(--gray-bg); border-radius: 8px; padding: 10px; margin: 8px 0 0;
+             font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+  .hsec { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 4px; }
+  .hsec h4 { margin: 10px 0 2px; font-size: 14px; }
+  .hrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; font-size: 13px; }
+  .hrow input { width: 90px; }
+  .hrow select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+                 border-radius: 6px; padding: 3px 6px; }
+  pre.copy { background: var(--gray-bg); border-radius: 8px; padding: 8px 10px; margin: 6px 0; font-size: 12px;
+             user-select: all; white-space: pre-wrap; word-break: break-all; }
   @media (max-width: 720px) { .hide-sm { display: none; } }
 </style>
 </head>
@@ -122,7 +134,7 @@
       <div class="sub">Private repos only · jobs labelled <span class="mono" id="req">local-docker</span></div>
     </div>
     <div class="sub"><span class="dot" id="dot"></span><span id="updated">connecting…</span>
-      <span class="who"><span id="user"></span> <button class="signout" id="pwOpen" type="button">change password</button> <button class="signout" id="tfaOpen" type="button">two-factor</button> <a class="signout" href="/cache">cache</a> <button class="signout" id="usersOpen" type="button" hidden>users</button> <button class="signout" id="settingsOpen" type="button" hidden>settings</button> <button class="pausebtn" id="pauseBtn" type="button" hidden>pause new jobs</button> <button class="signout" id="signout" type="button">sign out</button></span></div>
+      <span class="who"><span id="user"></span> <button class="signout" id="pwOpen" type="button">change password</button> <button class="signout" id="tfaOpen" type="button">two-factor</button> <a class="signout" href="/cache">cache</a> <button class="signout" id="usersOpen" type="button" hidden>users</button> <button class="signout" id="settingsOpen" type="button" hidden>settings</button> <button class="signout" id="imagesOpen" type="button" hidden>images</button> <button class="pausebtn" id="pauseBtn" type="button" hidden>pause new jobs</button> <button class="signout" id="signout" type="button">sign out</button></span></div>
   </header>
 
   <div id="alerts"></div>
@@ -135,10 +147,11 @@
   </div>
   <div id="projects"></div>
 
-  <div id="hostsWrap" hidden>
+  <div style="display:flex;justify-content:space-between;align-items:baseline">
     <h2>Docker hosts</h2>
-    <div id="hosts"></div>
+    <button class="signout" id="hostAdd" type="button" hidden>add host</button>
   </div>
+  <div id="hosts"></div>
 
   <h2>Runner containers</h2>
   <div id="runners"></div>
@@ -200,10 +213,8 @@
   <form id="settingsForm">
     <h3>Runner settings</h3>
     <div class="sub">Defaults come from the configuration (<span class="mono">.env</span>). Changes apply to runners
-      started from now on; runners already running keep their limits.</div>
-    <label for="setMax">Max concurrent runners on this machine <span class="muted">(0 pauses new runners)</span></label>
-    <input id="setMax" type="number" min="0" max="64" step="1" required>
-    <div class="sub setinfo" id="infoMax"></div>
+      started from now on; runners already running keep their limits. A host can have its own limits, and its
+      number of runners is set there too: see <b>Docker hosts</b>, manage.</div>
     <label for="setMem">Memory per runner <span class="muted">(e.g. 512m, 4g; empty = no limit)</span></label>
     <input id="setMem" placeholder="no limit" maxlength="20" autocomplete="off">
     <div class="sub setinfo" id="infoMem"></div>
@@ -217,6 +228,95 @@
       <button type="submit" class="primary">Save</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="imagesDialog" class="wide">
+  <form id="imagesForm">
+    <h3>Runner images</h3>
+    <div class="sub">A job with a job type label in <span class="mono">runs-on</span>, such as <span class="mono">frontend</span>, uses the image of that name.
+      All other jobs use the standard image. Rules here change that for one repo.</div>
+    <div id="imagesHave" class="sub"></div>
+    <table><thead><tr><th>Repo</th><th>Job type</th><th>Image</th><th></th></tr></thead><tbody id="imagesRows"></tbody></table>
+    <datalist id="imagesRepos"></datalist><datalist id="imagesNames"></datalist>
+    <div id="imagesMsg" class="dmsg" role="status"></div>
+    <div class="row">
+      <button type="button" id="imagesAdd">Add rule</button>
+      <button type="button" id="imagesClose">Close</button>
+      <button type="submit" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="hostDialog" class="wide">
+  <h3 id="hostTitle"></h3>
+  <div class="sub" id="hostFacts"></div>
+  <form id="hostLimits" class="hsec">
+    <h4>Limits per runner on this host</h4>
+    <div class="sub">Leave empty to use the general settings (<span id="hostGeneral"></span>). 0 means no limit.</div>
+    <div class="hrow">
+      <label for="hostMem">Memory</label> <input id="hostMem" placeholder="general" maxlength="20" autocomplete="off">
+      <label for="hostCpus">CPUs</label> <input id="hostCpus" placeholder="general" maxlength="10" autocomplete="off" inputmode="decimal">
+      <button type="submit" class="primary">Save</button>
+    </div>
+  </form>
+  <div class="hsec">
+    <h4>Logs</h4>
+    <div class="hrow">
+      <select id="hostLogOf" aria-label="Whose log"></select>
+      <button type="button" id="hostLogShow">Show last 200 lines</button>
+    </div>
+    <pre id="hostLog" class="mono" hidden></pre>
+  </div>
+  <div class="hsec">
+    <h4>Docker clean-up</h4>
+    <div class="sub">Deletes <b>every</b> image that no container uses, and build cache, if older than the given age. That
+      includes images of other projects on this host; they are pulled or built again when needed. Containers and
+      volumes are kept. Only while no job is running.</div>
+    <div class="hrow">
+      <label for="hostHours">Older than (hours)</label>
+      <input id="hostHours" type="number" min="1" max="8760" step="1" value="168">
+      <button type="button" class="danger" id="hostClean">Clean up</button>
+    </div>
+  </div>
+  <div class="hsec">
+    <h4>Agent</h4>
+    <div class="hrow">
+      <button type="button" id="hostRestart">Restart agent</button>
+      <button type="button" id="hostKey">New key</button>
+      <button type="button" class="danger" id="hostRemove">Remove host</button>
+    </div>
+  </div>
+  <div id="hostMsg" class="dmsg" role="status"></div>
+  <div class="row"><button type="button" id="hostClose">Close</button></div>
+</dialog>
+
+<dialog id="addHostDialog" class="wide">
+  <h3 id="addTitle">Add a Docker host</h3>
+  <form id="addHostForm">
+    <div class="sub">Another machine with Docker that runs jobs for this dispatcher. Its processor must match the
+      labels <span class="mono" id="addLabels"></span>.</div>
+    <div class="hrow">
+      <label for="addName">Name</label>
+      <input id="addName" style="width:180px" placeholder="e.g. opi2" required maxlength="32" pattern="[a-z0-9][a-z0-9\-]{0,31}"
+             title="Lowercase letters, digits and -" autocomplete="off">
+      <label for="addMax">Max runners</label>
+      <input id="addMax" type="number" min="0" max="64" step="1" value="2" required>
+      <button type="submit" class="primary">Add</button>
+    </div>
+  </form>
+  <div id="hostSetup" hidden>
+    <p class="sub">On <b id="setupName"></b>, copy this repository there and then:</p>
+    <div>1. Save this key as <span class="mono">secrets/agent/agent.key</span>. It isn't shown again.</div>
+    <pre class="copy mono" id="setupKey"></pre>
+    <div>2. Save this certificate as <span class="mono">secrets/agent/dispatcher.crt</span>.</div>
+    <pre class="copy mono" id="setupCrt" style="max-height:110px;overflow:auto"></pre>
+    <div>3. Copy <span class="mono">.env.example</span> to <span class="mono">.env</span> and set these in it. Use this
+      machine's network name or address in <span class="mono">DISPATCHER_URL</span>.</div>
+    <pre class="copy mono" id="setupEnv"></pre>
+    <div>4. Run <span class="mono">./deploy.sh</span> (Windows: <span class="mono">deploy.cmd</span>).</div>
+  </div>
+  <div id="addMsg" class="dmsg" role="status"></div>
+  <div class="row"><button type="button" id="addClose">Close</button></div>
 </dialog>
 
 <dialog id="usersDialog" class="wide">
@@ -252,14 +352,18 @@ function dur(sec) {
   const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
   return h ? `${h}h ${m}m` : m ? `${m}m ${s}s` : `${s}s`;
 }
+const gb = b => (b / 1e9).toFixed(b < 1e10 ? 1 : 0);
 function ago(epoch) { return epoch ? dur(Date.now() / 1000 - epoch) + " ago" : "–"; }
 
 function jobPill(j) {
   if (j.status === "in_progress") return '<span class="pill p-run">running</span>';
   if (j.status === "queued") {
-    if (!j.local) return '<span class="pill p-queue">queued</span>';
+    if (!j.local) return `<span class="pill p-queue">${esc(j.phase || "queued")}</span>`;
     if (j.phase === "runner starting") return '<span class="pill p-start">runner starting</span>';
     if (j.phase === "waiting for free slot") return '<span class="pill p-queue">waiting for free slot</span>';
+    if (j.phase === "waiting for another dispatcher")
+      return '<span class="pill p-gray" title="Left to the other dispatcher for a while; taken here if it doesn\'t start it">left to other dispatcher</span>';
+    if (j.phase && j.phase.startsWith("no ")) return `<span class="pill p-queue">${esc(j.phase)}</span>`;
     if (j.phase === "paused") return '<span class="pill p-queue">paused</span>';
     return '<span class="pill p-queue">queued</span>';
   }
@@ -295,11 +399,11 @@ function render() {
   const waitingSlot = local.filter(j => j.phase === "waiting for free slot").length;
   const queuedLocal = local.filter(j => j.status === "queued").length;
   const hosted = all.filter(j => !j.local).length;
-  const containersUp = (data.containers || []).filter(c => c.status === "running" && c.online !== false).length;
+  const containersUp = (data.containers || []).filter(c => (c.status === "running" || c.status === "starting") && c.online !== false).length;
   const hosts = data.hosts || [];
   const multiHost = hosts.length > 1;
   const served = Object.values(data.served || {}).reduce((a, b) => a + b, 0);
-  const max = data.capacity ?? data.max_runners ?? 1;
+  const max = data.capacity ?? 0;
   const rates = Object.entries(data.rate || {}).filter(([, r]) => r && r.limit);
   const minRate = rates.length ? rates.reduce((m, [, r]) => Math.min(m, r.remaining / r.limit), 1) : null;
 
@@ -311,7 +415,22 @@ function render() {
   const recentCrit = (data.events || []).filter(e => e.level === "critical" && now - e.time < 3600);
   recentCrit.forEach(e => alerts.push(`${e.repo}: ${e.message}`));
   hosts.filter(h => !h.online && h.last_seen).forEach(h =>
-    alerts.push(`Host ${h.id} is offline: it gets no new jobs, and queued jobs start on the other hosts.`));
+    alerts.push(h.outdated
+      ? `Host ${h.id} runs another version of this software, so it was refused. Update it.`
+      : `Host ${h.id} is offline: it gets no new jobs, and queued jobs start on the other hosts.`));
+  const warn = data.warn || {};
+  const diskPct = h => h.stats && h.stats.disk_total ? h.stats.disk_used / h.stats.disk_total * 100 : null;
+  const diskHigh = h => diskPct(h) !== null && diskPct(h) >= (warn.disk_percent || 85);
+  const hot = h => h.stats && h.stats.temp_c != null && h.stats.temp_c >= (warn.temp_c || 80);
+  if (data.generated_at && !hosts.length) alerts.push("There are no Docker hosts, so no job can run. Add one below.");
+  hosts.filter(h => h.online).forEach(h => {
+    if (diskHigh(h)) alerts.push(`Host ${h.id}: its Docker disk is ${Math.round(diskPct(h))}% full.`);
+    if (hot(h)) alerts.push(`Host ${h.id} is hot: ${Math.round(h.stats.temp_c)} °C.`);
+    if (h.docker_ok === false) alerts.push(`Host ${h.id}: Docker doesn't answer, probably because it is busy. It gets no new jobs for now.`);
+    if (!h.image) alerts.push(`Host ${h.id} has no runner image, so it gets no jobs. Deploy it again.`);
+    if (h.wrong_arch) alerts.push(`Host ${h.id} (${h.stats.arch}) doesn't match RUNNER_LABELS (${(data.labels || []).join(", ")}), so it gets no jobs.`);
+    if (h.outdated) alerts.push(`Host ${h.id} runs another version of this software. Update it.`);
+  });
   $("alerts").innerHTML = alerts.length
     ? `<div class="alert">${alerts.map(a => `<div>${esc(a)}</div>`).join("")}</div>` : "";
 
@@ -368,7 +487,7 @@ function render() {
           ${r.jobs.map(j => `<tr>
             <td>${jobPill(j)}</td>
             <td><span class="muted">${esc(j.workflow)} #${esc(j.run_number)}</span> · <span class="job">${esc(j.name)}</span>
-                ${j.local ? "" : '<span class="tag">GitHub-hosted</span>'}</td>
+                ${j.local || j.phase ? "" : '<span class="tag">GitHub-hosted</span>'}</td>
             <td class="hide-sm mono">${esc(j.branch)}</td>
             <td class="hide-sm mono">${esc(j.runner) || '<span class="muted">–</span>'}</td>
             <td class="num" data-job="${esc(j.id)}">${jobTime(j, now)}</td>
@@ -379,29 +498,40 @@ function render() {
     }).join("")}</div>`).join("")
     : `<div class="empty">No active jobs right now.</div>`;
 
-  // Docker hosts (only shown when there is more than this machine)
-  $("hostsWrap").hidden = !multiHost;
+  // Docker hosts
+  const owner = data.role === "owner";
+  $("hostAdd").hidden = !owner;
   const editing = document.activeElement && document.activeElement.classList.contains("hostmax");
-  if (multiHost && !editing) {
-    const owner = data.role === "owner";
+  const part = (used, total, bad) => !total ? "–"
+    : `<span class="${bad ? "warnv" : ""}" title="${gb(used)} of ${gb(total)} GB">${Math.round(used / total * 100)}%</span>`;
+  if (!hosts.length) $("hosts").innerHTML = `<div class="empty">${data.generated_at ? "No Docker hosts yet." : "Waiting for the first poll…"}</div>`;
+  else if (!editing) {
     $("hosts").innerHTML = `<div class="card"><div class="wrap"><table>
-      <tr><th>Host</th><th>State</th><th>Runners</th><th class="hide-sm">Caching proxy</th><th class="hide-sm">Last contact</th>${owner ? "<th>Max runners</th><th></th>" : ""}</tr>
+      <tr><th>Host</th><th>State</th><th>Runners</th><th>CPU</th><th>Memory</th><th>Disk</th><th class="hide-sm">Temp.</th><th class="hide-sm">Caching proxy</th><th class="hide-sm">Last contact</th>${owner ? "<th>Max runners</th><th></th>" : ""}</tr>
       ${hosts.map(h => {
-        const state = !h.online ? (h.last_seen ? '<span class="pill p-bad">offline</span>' : '<span class="pill p-gray">not connected yet</span>')
+        const st = h.online && h.stats || {};
+        const state = !h.online ? (h.outdated ? '<span class="pill p-bad">needs update</span>' : h.last_seen ? '<span class="pill p-bad">offline</span>' : '<span class="pill p-gray">not connected yet</span>')
           : h.drain ? '<span class="pill p-queue">draining</span>'
           : !h.image ? '<span class="pill p-bad">no runner image</span>'
+          : h.wrong_arch ? '<span class="pill p-bad">wrong processor</span>'
+          : h.outdated ? '<span class="pill p-queue">needs update</span>'
           : '<span class="pill p-ok">online</span>';
         const proxy = !h.online ? "–" : h.proxy
-          ? `<a href="/cache${h.local ? "" : "?host=" + encodeURIComponent(h.id)}" title="Cache of ${esc(h.id)}">${h.gateway ? "on, gateway" : "on"}</a>`
+          ? `<a href="/cache?host=${encodeURIComponent(h.id)}" title="Cache of ${esc(h.id)}">${h.gateway ? "on, gateway" : "on"}</a>`
           : '<span class="muted">off</span>';
         return `<tr><td class="mono">${esc(h.id)}${h.local ? '<span class="tag">this machine</span>' : ""}</td>
           <td>${state}</td>
           <td class="num">${esc(h.running)}${h.pending ? ` <span class="muted">+${esc(h.pending)} starting</span>` : ""} / ${esc(h.max_runners)}</td>
+          <td class="num">${st.cpu_percent == null ? "–" : Math.round(st.cpu_percent) + "%"}</td>
+          <td class="num">${part(st.mem_used, st.mem_total)}</td>
+          <td class="num">${part(st.disk_used, st.disk_total, diskHigh(h))}</td>
+          <td class="hide-sm num">${st.temp_c == null ? "–" : `<span class="${hot(h) ? "warnv" : ""}">${Math.round(st.temp_c)} °C</span>`}</td>
           <td class="hide-sm">${proxy}</td>
-          <td class="hide-sm num">${h.local ? "–" : ago(h.last_seen)}</td>
+          <td class="hide-sm num">${ago(h.last_seen)}</td>
           ${owner ? `<td><input class="hostmax" type="number" min="0" max="64" step="1" value="${esc(h.max_runners)}"
                        data-host="${esc(h.id)}" aria-label="Max runners on ${esc(h.id)}" title="Press Enter to save"></td>
-            <td>${h.local ? "" : `<button class="signout" type="button" data-drain="${esc(h.id)}" data-on="${h.drain ? "" : "1"}">${h.drain ? "take new jobs" : "drain"}</button>`}</td>` : ""}</tr>`;
+            <td class="hactions"><button class="signout" type="button" data-drain="${esc(h.id)}" data-on="${h.drain ? "" : "1"}">${h.drain ? "take new jobs" : "drain"}</button>
+              <button class="signout" type="button" data-manage="${esc(h.id)}">manage</button></td>` : ""}</tr>`;
       }).join("")}</table></div></div>`;
   }
 
@@ -409,15 +539,21 @@ function render() {
   const jobByRunner = Object.fromEntries(local.filter(j => j.runner).map(j => [j.runner, j]));
   const cs = (data.containers || []).slice().sort((a, b) => b.created - a.created);
   $("runners").innerHTML = cs.length ? `<div class="card"><div class="wrap"><table>
-      <tr><th>Container</th>${multiHost ? "<th>Host</th>" : ""}<th>Repo</th><th>State</th><th>Job</th><th>Age</th><th></th></tr>
+      <tr><th>Container</th>${multiHost ? "<th>Host</th>" : ""}<th>Repo</th><th>Progress</th><th>Job</th><th>Age</th><th></th></tr>
       ${cs.map(c => {
         const j = jobByRunner[c.name];
-        return `<tr><td class="mono">${esc(c.name)}</td>${multiHost ? `<td class="mono">${esc(c.host)}${c.online === false ? ' <span class="pill p-bad">offline</span>' : ""}</td>` : ""}<td>${esc(c.repo)}</td>
-          <td>${c.status === "running" ? (j ? '<span class="pill p-run">busy</span>' : '<span class="pill p-start">idle / connecting</span>')
-                                       : `<span class="pill p-gray">${esc(c.status)}</span>`}</td>
-          <td>${j ? `${esc(j.workflow)} · ${esc(j.name)}` : '<span class="muted">–</span>'}</td>
+        // how long it has been at this point, and what it is doing
+        const at = c.stage_seconds == null ? "" : ` <span class="muted">${dur(c.stage_seconds + now - data.generated_at)}</span>`;
+        const img = c.image ? ` <span class="tag">${esc(c.image)}</span>` : "";
+        const pill = c.status === "starting" ? `<span class="pill p-start">${esc(c.stage || "starting")}</span>${at}`
+          : c.status !== "running" ? `<span class="pill p-gray">${esc(c.status)}</span>`
+          : j || c.job ? `<span class="pill p-run">busy</span>${c.step ? ` ${esc(c.step)}${at}` : ""}`
+          : `<span class="pill p-start">${esc(c.stage || "idle / connecting")}</span>${at}`;
+        return `<tr><td class="mono">${esc(c.name)}${img}</td>${multiHost ? `<td class="mono">${esc(c.host)}${c.online === false ? ' <span class="pill p-bad">offline</span>' : ""}</td>` : ""}<td>${esc(c.repo)}</td>
+          <td>${pill}</td>
+          <td>${j ? `${esc(j.workflow)} · ${esc(j.name)}` : c.job ? esc(c.job) : '<span class="muted">–</span>'}</td>
           <td class="num">${dur(now - c.created)}</td>
-          <td>${c.status === "running" && c.online !== false ? killBtn(c.name, j ? `${j.workflow} · ${j.name}` : "") : ""}</td></tr>`;
+          <td>${(c.status === "running" || c.status === "starting") && c.online !== false ? killBtn(c.name, j ? `${j.workflow} · ${j.name}` : "") : ""}</td></tr>`;
       }).join("")}</table></div></div>`
     : `<div class="empty">No runner containers. Runners start automatically when a local job is queued.</div>`;
 
@@ -453,7 +589,7 @@ async function poll() {
       data = await r.json(); lastFetchOk = Date.now() / 1000;
       $("user").textContent = data.user ? `${data.user}${data.role === "owner" ? " (owner)" : ""}` : "";
       $("usersOpen").hidden = data.role !== "owner";
-      $("settingsOpen").hidden = data.role !== "owner";
+      $("imagesOpen").hidden = $("settingsOpen").hidden = data.role !== "owner";
       $("pauseBtn").hidden = data.role !== "owner";
       if (data.must_change_password) { openPw(true); return; }
     }
@@ -594,7 +730,7 @@ async function manage(body, confirmText) {
   poll();  // our own role may have changed
 }
 // ---- runner settings (owners only) ----
-const SETTING_FIELDS = { max_runners: ["setMax", "infoMax"], runner_memory: ["setMem", "infoMem"],
+const SETTING_FIELDS = { runner_memory: ["setMem", "infoMem"],
                          runner_cpus: ["setCpus", "infoCpus"] };
 let settingsShown = {};
 function showSettings(s) {
@@ -625,20 +761,54 @@ $("settingsOpen").addEventListener("click", () => {
 $("settingsClose").addEventListener("click", () => $("settingsDialog").close());
 $("settingsReset").addEventListener("click", () => {
   if (confirm("Use the configuration defaults for all runner settings?"))
-    saveSettings({ max_runners: null, runner_memory: null, runner_cpus: null });
+    saveSettings({ runner_memory: null, runner_cpus: null });
 });
 $("settingsForm").addEventListener("submit", ev => {
   ev.preventDefault();
   const body = {};
-  const max = $("setMax").value.trim();
-  if (max !== settingsShown.max_runners) body.max_runners = Number(max);
   if ($("setMem").value.trim() !== settingsShown.runner_memory) body.runner_memory = $("setMem").value.trim();
   if ($("setCpus").value.trim() !== settingsShown.runner_cpus) body.runner_cpus = $("setCpus").value.trim();
   if (!Object.keys(body).length) return say("settingsMsg", "Nothing changed.");
   saveSettings(body);
 });
 
-// ---- Docker hosts (owners only): limit per host, drain ----
+// ---- runner images (owners only) ----
+const imageRow = (x = {}) => `<tr>
+  <td><input name="repo" list="imagesRepos" aria-label="Repo" placeholder="owner/repo" maxlength="141" value="${esc(x.repo || "")}"></td>
+  <td><input name="type" aria-label="Job type" placeholder="(jobs without a type)" maxlength="40" value="${esc(x.type || "")}"></td>
+  <td><input name="image" list="imagesNames" aria-label="Image" placeholder="(standard)" maxlength="40" value="${esc(x.image || "")}"></td>
+  <td><button type="button" data-rmrule>remove</button></td></tr>`;
+function showImages(settings) {
+  const rules = (settings.image_rules || {}).value || [];
+  $("imagesRows").innerHTML = rules.map(imageRow).join("") || imageRow();
+}
+$("imagesOpen").addEventListener("click", async () => {
+  const hosts = data.hosts || [], names = [...new Set(hosts.flatMap(h => Object.keys(h.images || {})))].sort();
+  $("imagesHave").textContent = names.length
+    ? "Built: " + names.map(n => `${n} (${hosts.filter(h => (h.images || {})[n] !== undefined).map(h => h.id).join(", ")})`).join(" · ")
+    : "No host has built an extra image yet. List them in RUNNER_IMAGES in the host's .env and deploy it.";
+  $("imagesNames").innerHTML = names.map(n => `<option value="${esc(n)}">`).join("");
+  $("imagesRepos").innerHTML = (data.served_repos || []).map(n => `<option value="${esc(n)}">`).join("");
+  $("imagesRows").innerHTML = ""; say("imagesMsg", ""); $("imagesDialog").showModal();
+  const r = await fetch("/api/settings", { cache: "no-store" });
+  if (r.status === 401) { location.href = "/login?e=expired"; return; }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) return say("imagesMsg", j.message || `Failed (${r.status}).`, "err");
+  showImages(j.settings || {});
+});
+$("imagesClose").addEventListener("click", () => $("imagesDialog").close());
+$("imagesAdd").addEventListener("click", () => $("imagesRows").insertAdjacentHTML("beforeend", imageRow()));
+$("imagesRows").addEventListener("click", ev => { const b = ev.target.closest("[data-rmrule]"); if (b) b.closest("tr").remove(); });
+$("imagesForm").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const rules = [...$("imagesRows").rows].map(tr => Object.fromEntries([...tr.querySelectorAll("input")].map(i => [i.name, i.value.trim()])))
+    .filter(x => x.repo || x.type || x.image);
+  const [ok, status, j] = await api("/api/settings", { image_rules: rules });
+  say("imagesMsg", j.message || (ok ? "Saved." : `Failed (${status}).`), ok ? "ok" : "err");
+  if (ok && j.settings) showImages(j.settings);
+});
+
+// ---- Docker hosts (owners only) ----
 async function saveHost(body) {
   const [ok, status, j] = await api("/api/hosts", body);
   if (!ok) alert(j.message || `Failed (${status}).`);
@@ -659,6 +829,97 @@ document.addEventListener("click", ev => {
   if (on && !confirm(`Drain ${host}?\n\nIts running jobs finish normally; it gets no new jobs until you undo this.`)) return;
   btn.disabled = true;
   saveHost({ host, drain: on });
+});
+
+let hostShown = "";
+const hostNow = () => ((data && data.hosts) || []).find(h => h.id === hostShown);
+document.addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-manage]");
+  if (!btn) return;
+  hostShown = btn.dataset.manage;
+  const h = hostNow(), st = h.stats || {};
+  $("hostTitle").textContent = h.id + (h.local ? " (this machine)" : "");
+  $("hostFacts").textContent = [st.arch, st.cpus && `${st.cpus} CPUs`, st.mem_total && `${gb(st.mem_total)} GB memory`,
+    st.disk_total && `${gb(st.disk_total)} GB disk for Docker`, st.docker && `Docker ${st.docker}`,
+    Object.keys(h.images || {}).length && `images: ${Object.keys(h.images).join(", ")}`,
+    st.version && `software ${st.version}${st.version === data.version ? "" : ` (dispatcher: ${data.version})`}`]
+    .filter(Boolean).join(" · ") || "This host hasn't connected yet.";
+  $("hostMem").value = h.runner_memory == null ? "" : h.runner_memory || "0";
+  $("hostCpus").value = h.runner_cpus == null ? "" : h.runner_cpus || "0";
+  const mine = (data.containers || []).filter(c => c.host === h.id).map(c => c.name);
+  $("hostLogOf").innerHTML = [["agent", "agent"], ["proxy", "caching proxy"], ["mirror", "Docker Hub mirror"], ...mine.map(n => [n, n])]
+    .map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
+  $("hostLog").hidden = true; $("hostLog").textContent = "";
+  $("hostKey").hidden = $("hostRemove").hidden = !!h.local;
+  $("hostGeneral").textContent = "…";
+  say("hostMsg", ""); $("hostDialog").showModal();
+  const r = await fetch("/api/settings", { cache: "no-store" });
+  const s = r.ok ? (await r.json()).settings : null;
+  if (s) $("hostGeneral").textContent = `memory ${s.runner_memory.value || "no limit"}, CPUs ${s.runner_cpus.value || "no limit"}`;
+});
+$("hostClose").addEventListener("click", () => $("hostDialog").close());
+$("hostLimits").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const val = id => { const v = $(id).value.trim(); return v === "" ? null : v === "0" ? "" : v; };
+  const [ok, status, j] = await api("/api/hosts", { host: hostShown, runner_memory: val("hostMem"), runner_cpus: val("hostCpus") });
+  say("hostMsg", j.message || `Failed (${status}).`, ok ? "ok" : "err"); poll();
+});
+// Ask the host's agent; the answer comes with its next sync, a few seconds later.
+async function runOnHost(btn, body) {
+  const host = hostShown;
+  btn.disabled = true; say("hostMsg", `Asking ${host}…`);
+  const [ok, status, j] = await api("/api/hosts/run", { host, ...body });
+  btn.disabled = false;
+  if (host !== hostShown) return null;
+  say("hostMsg", ok && j.text !== undefined ? "" : j.message || `Failed (${status}).`, ok ? "ok" : "err");
+  return ok ? j : null;
+}
+$("hostLogShow").addEventListener("click", async ev => {
+  const j = await runOnHost(ev.target, { action: "logs", of: $("hostLogOf").value, lines: 200 });
+  if (!j) return;
+  $("hostLog").hidden = false; $("hostLog").textContent = j.text || "(empty)";
+  $("hostLog").scrollTop = $("hostLog").scrollHeight;
+});
+$("hostClean").addEventListener("click", ev => {
+  const hours = Number($("hostHours").value);
+  if (!Number.isInteger(hours) || hours < 1) return say("hostMsg", "Hours must be a whole number from 1 to 8760.", "err");
+  if (!confirm(`Clean up Docker on ${hostShown}?\n\nThis deletes ALL images there that no container uses and that are older than ${hours} hours, also those of other projects. It can't be undone.`)) return;
+  runOnHost(ev.target, { action: "cleanup", older_than_hours: hours }).then(poll);
+});
+$("hostRestart").addEventListener("click", ev => runOnHost(ev.target, { action: "restart" }));
+$("hostKey").addEventListener("click", async () => {
+  if (!confirm(`Make a new key for ${hostShown}?\n\nIts current key stops working at once. Until the new one is in place there, it is offline, and its running jobs stop after 5 minutes.`)) return;
+  const [ok, status, j] = await api("/api/hosts", { host: hostShown, action: "new-key" });
+  if (!ok) return say("hostMsg", j.message || `Failed (${status}).`, "err");
+  $("hostDialog").close(); openAddHost(); showSetup(hostShown, j);
+});
+$("hostRemove").addEventListener("click", async () => {
+  if (!confirm(`Remove ${hostShown}?\n\nIt gets no more jobs, and jobs still running there are stopped within 5 minutes. Drain it first to let them finish.`)) return;
+  const [ok, status, j] = await api("/api/hosts", { host: hostShown, action: "remove" });
+  if (!ok) return say("hostMsg", j.message || `Failed (${status}).`, "err");
+  $("hostDialog").close(); poll();
+});
+function openAddHost() {
+  $("addHostForm").reset(); $("addHostForm").hidden = false; $("hostSetup").hidden = true;
+  $("addTitle").textContent = "Add a Docker host";
+  $("addLabels").textContent = (data.labels || []).join(", ");
+  say("addMsg", ""); $("addHostDialog").showModal();
+}
+function showSetup(name, j) {
+  $("addHostForm").hidden = true; $("hostSetup").hidden = false;
+  $("addTitle").textContent = `Set up ${name}`; $("setupName").textContent = name;
+  $("setupKey").textContent = j.setup.key; $("setupCrt").textContent = j.setup.certificate; $("setupEnv").textContent = j.setup.env;
+  say("addMsg", j.message, "ok");
+}
+$("hostAdd").addEventListener("click", openAddHost);
+$("addClose").addEventListener("click", () => $("addHostDialog").close());
+$("addHostDialog").addEventListener("close", () => { $("setupKey").textContent = ""; });
+$("addHostForm").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const name = $("addName").value.trim();
+  const [ok, status, j] = await api("/api/hosts", { host: name, action: "add", max_runners: Number($("addMax").value) });
+  if (!ok) return say("addMsg", j.message || `Failed (${status}).`, "err");
+  showSetup(name, j); poll();
 });
 
 $("pauseBtn").addEventListener("click", async () => {
@@ -716,7 +977,7 @@ document.addEventListener("click", async ev => {
 Job: ${label}` : "") + `
 
 ` +
-    `• The job stops immediately (on another host: at its agent's next sync, within seconds).
+    `• The job stops at its host's next sync, within seconds.
 ` +
     `• GitHub will mark the job FAILED with a generic "runner lost communication / shutdown" message. ` +
     `It will NOT say that you stopped it.

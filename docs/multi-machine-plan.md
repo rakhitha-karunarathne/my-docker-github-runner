@@ -1,7 +1,9 @@
 # Plan: one dispatcher, agents on several machines
 
 **Status: approach A is built** (phases 1 to 4, with the gaps listed under "Built so
-far" in section 6). It is covered by unit tests and was tried with real Docker and a real
+far" in section 6). Since then, the dispatcher's own machine has an agent too, and
+`docker-compose.agent.yml` is part of `docker-compose.yml`: see [arm64-plan.md](arm64-plan.md).
+The text below describes the earlier design. It is covered by unit tests and was tried with real Docker and a real
 HTTPS connection on one machine, but **not yet on two machines**. Approach B is not
 built. Setup: [multi-machine-setup.md](multi-machine-setup.md).
 
