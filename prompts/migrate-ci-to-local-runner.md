@@ -6,6 +6,10 @@ and paste the output; never guess. Change its existing GitHub Actions
 workflows so the Linux jobs run on my local self-hosted runner instead of
 GitHub-hosted runners. Keep the change minimal, reversible, and reviewable.
 
+**If this repo was migrated before** (its jobs already use the `USE_GITHUB_RUNNER`
+expression), keep what is right and only bring it up to date: go through every section,
+compare, and change what differs. Section 6 (runner images) is new.
+
 ## Hard rules (stop if any fail)
 1. **Private repos only.** First run `gh repo view --json visibility -q .visibility`
    If `gh` isn't available, ask me for the repo's visibility. If the result is anything other than `PRIVATE`,
@@ -16,23 +20,29 @@ GitHub-hosted runners. Keep the change minimal, reversible, and reviewable.
 3. Don't commit or push unless I ask. Show me the diff and a summary.
 4. Only touch files under `.github/workflows/` (and `.github/actions/` composite
    actions if they hard-code a runner), plus the agent instruction files and the
-   one policy workflow described in section 5. Don't add any other files.
+   one policy workflow described in section 5. Don't add any other files. In particular, a
+   runner Dockerfile (section 6) goes in your answer, never in this repo.
 
 ## About the runner
 - Workflows select it with the labels `[self-hosted, local-docker]`.
-  The runner has exactly these labels: `self-hosted, linux, x64, local-docker`.
+  x64 runners have exactly the labels `self-hosted, linux, x64, local-docker`. There may
+  also be ARM64 runners, with `arm64` instead of `x64`.
   A job is picked up only if its `runs-on` labels include `local-docker`
-  **and** use only those four labels.
+  **and** use only labels of one of these, plus at most one job type label (section 6).
+- Without `x64` or `arm64`, a job can run on **either**. Add `x64` to a job that needs it:
+  `[self-hosted, local-docker, x64]`. That is every Android build, every job that builds
+  Docker images for x64 servers, and any job using tools or images that have no ARM64
+  version. If you're not sure a job works on ARM64, add `x64`.
 - Each job gets a fresh, ephemeral container (one job, then destroyed), so
   there's no state between jobs or runs, **except downloads**: `~/.gradle`,
   the tool cache (`~/_work/_tool`, used by `actions/setup-*`), `~/.cache`,
   `~/.npm`, `~/.m2` and `/opt/android-sdk` are persistent Docker volumes, kept
   per repo and per concurrent runner slot. JDKs, Gradle and dependencies are
   usually already there.
-- OS: **Ubuntu 24.04, x64**. User `runner` with passwordless `sudo`.
+- OS: **Ubuntu 24.04**, x64 or ARM64. User `runner` with passwordless `sudo`.
 - Preinstalled: `git`, `curl`, `jq`, `unzip`, `python3`, `docker` CLI with
   **buildx** and **compose** (talking to the host Docker engine), OpenJDK 21,
-  and the **Android SDK** (`ANDROID_HOME=/opt/android-sdk`, licenses accepted,
+  and, on x64 only, the **Android SDK** (`ANDROID_HOME=/opt/android-sdk`, licenses accepted,
   platform-tools, `platforms;android-37.0`, `build-tools;37.0.0`).
 - **Not** preinstalled, unlike `ubuntu-latest`: node/npm, other JDK versions, dotnet, go,
   gcc/make/build-essential, wget, zip, browsers, cloud CLIs (aws/az/gcloud),
@@ -173,6 +183,8 @@ Add these setup steps **unconditionally**, not only for the local runner. They'r
     `actions/cache` steps for `~/.gradle`, `~/.npm`, `~/.cache/*`, `~/.m2`:
     gate them with `if: runner.environment != 'self-hosted'`, or for a
     `cache:` input use an expression that is empty on self-hosted.
+  - Put `${{ runner.arch }}` in the key of every `actions/cache` step that stays, or x64 and
+    ARM64 runners restore each other's compiled files.
   - Keep `actions/cache` for project folders (e.g. `node_modules`, build
     outputs) only if they are small; they too restore at home-connection speed.
 - **Docker layer cache:** `cache-from: type=gha` / `cache-to: type=gha,mode=max`
@@ -195,7 +207,7 @@ locally unless I say otherwise, set up both of these:
 
 **a) A persistent instruction for coding agents.** Create `AGENTS.md` in the repo
 root, or append this section to it if it exists (don't duplicate it if already
-present). Use this text exactly:
+present, but replace an older version of it). Use this text exactly:
 
 ````markdown
 ## CI runner policy (always follow)
@@ -204,21 +216,26 @@ present). Use this text exactly:
   ```yaml
   runs-on: ${{ vars.USE_GITHUB_RUNNER == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","local-docker"]') }}
   ```
+  One job type label may be added to the list: `frontend` (headless Chromium), `backend`
+  (Maven, C compiler) or `android` (every Android build). Ask the user first whether that
+  image is built on the runners; a job whose label has no image waits forever.
   Don't use a bare `ubuntu-latest` / `ubuntu-XX.04`.
 - Use a GitHub-hosted runner only if the user explicitly asks for one, or the job
   needs macOS / Windows / ARM / GPU / an Android emulator (no KVM locally).
   Then mark the line with a trailing comment
   `# runner: github-hosted (<reason>)` so the policy check allows it.
-- Android builds and unit tests DO run locally: the Android SDK is preinstalled
+- Android builds and unit tests DO run locally, with `android` in `runs-on` (or `x64`, if that image isn't built): the Android SDK is preinstalled there
   (`ANDROID_HOME`); add `actions/setup-java` and `gradle/actions/setup-gradle`
   with `cache-disabled: ${{ runner.environment == 'self-hosted' }}` (the local
   runner keeps `~/.gradle`, the tool cache, `~/.cache`, `~/.npm`, `~/.m2` and
   the Android SDK on persistent per-repo volumes; don't restore those from
   GitHub's cache there).
-- Local runner facts: ephemeral Ubuntu 24.04 x64 container; preinstalled only
-  git, curl, jq, unzip, python3, docker + buildx + compose, OpenJDK 21 and the
-  Android SDK; passwordless sudo.
+- Local runner facts: ephemeral Ubuntu 24.04 container, x64 or ARM64 (add the label `x64` to
+  `runs-on` for jobs that need it); preinstalled only git, curl, jq, unzip, python3,
+  docker + buildx + compose, OpenJDK 21 and, on x64, the Android SDK; passwordless sudo.
   Add `actions/setup-*` or `apt-get` steps for anything else (unconditionally).
+  The repo may have its own runner image with more tools, but it is set up in the runner project,
+  so keep these steps: they are quick when the tools are there.
 - Docker is the host engine: no job-level `services:` or `container:`. Start
   containers with `docker run` / `docker compose` steps using random host ports
   (`-p PORT`), unique names containing `${{ github.run_id }}-${{ github.job }}`,
@@ -277,6 +294,79 @@ run the same `grep` pipeline locally, or reason through each match. Any line
 that must stay GitHub-hosted (including matrix `os:` entries) gets the
 `# runner: github-hosted (<reason>)` comment.
 
+### 6. Runner images: job types and an image for this repo
+Every job can run in the **standard image** described above. That stays the default: a job
+without a job type label in a repo without its own image keeps working exactly as before.
+Use another image only where it saves real time.
+
+**Job types.** One extra label picks an image that has more tools:
+
+| Label | Adds to the standard image | Use it for |
+|---|---|---|
+| `frontend` | the system libraries Chromium needs | jobs that run Playwright or another headless Chromium |
+| `backend` | Maven, `gcc`, `g++`, `make` | jobs that use `mvn` without a wrapper, or compile C code (cgo, native modules) |
+| `android` | nothing, but only runs where the Android SDK is | every Android build |
+
+```yaml
+runs-on: ${{ vars.USE_GITHUB_RUNNER == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","local-docker","frontend"]') }}
+```
+
+- **Before you use a label, ask me whether that image is built on my runners** (the dashboard
+  lists them under **images**). A job whose label has no image waits forever.
+- At most one of them per job. A plain Node, Gradle or Docker job needs none.
+- `android` replaces `x64` on Android jobs. Jobs building Docker images for x64 keep `x64`,
+  which can be combined with a job type.
+- Keep the steps that install the same tools (`npx playwright install --with-deps chromium`,
+  `apt-get install ...`). They finish quickly when everything is there, and the job still works on
+  GitHub-hosted runners and in the standard image.
+- Keep `actions/setup-node`, `setup-java` and so on: their downloads are already cached.
+
+**An image for this repo.** Suggest one only if jobs spend a noticeable time in each run (say
+over 30 seconds) installing the same things, and no job type covers them. Look for `apt-get
+install`, tool downloads with `curl`, `pip install` of command-line tools, and similar. Check the
+step times of a recent run (`gh run view <id> --json jobs`) instead of guessing. If nothing
+qualifies, say so and stop here; most repos don't need one.
+
+The Dockerfile belongs to my **runner project**, not to this repo, because building it runs
+commands on my Docker host. So don't add it here. Give it to me in your answer, in this form:
+
+```dockerfile
+# images/<name>/Dockerfile in the runner project. <What it adds, and for which jobs.>
+ARG BASE=gh-runner:latest
+FROM ${BASE}
+USER root
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends <packages>; \
+    rm -rf /var/lib/apt/lists/*
+USER runner
+# Leave this out if the jobs build Android apps.
+LABEL ldr.skip-caches="android-sdk"
+```
+
+- `<name>`: this repo's name in lowercase, or `<repo>-<job type>` for one job type only. Only
+  letters, digits, `-`, `_` and dots, at most 40 characters.
+- It must build on the standard image (`ARG BASE` and `FROM ${BASE}`), end with `USER runner`,
+  and not change `ENTRYPOINT`, `CMD` or `WORKDIR`.
+- To extend a job type's image, use `FROM gh-runner-backend:latest` instead of the first two
+  lines, and say that `backend` must come before it in `RUNNER_IMAGES`.
+- It must build on x64 and ARM64, or say that it is only for x64. Pin the versions of tools
+  you download, and check their checksums.
+- No secrets, tokens, source code or project dependencies in it. Dependencies belong in the
+  caches, which are persistent already.
+- Nothing in the folders under persistent volumes (`~/.gradle`, `~/_work/_tool`, `~/.cache`,
+  `~/.npm`, `~/.m2`): an existing volume hides what the image has there.
+
+With it, tell me these steps, filled in:
+1. Save it as `images/<name>/Dockerfile` in the runner project.
+2. Add `<name>` to `RUNNER_IMAGES` in `.env` on each host that should take these jobs, and
+   deploy those hosts.
+3. In the dashboard under **images**, add the rule: repo `<owner>/<repo>`, job type `<type>` or
+   empty for jobs without a type, image `<name>`.
+
+This repo's workflows need **no change** for that. Keep their install steps, so they work before
+the image exists and on GitHub-hosted runners.
+
 ## Output
 1. The visibility check result.
 2. A table: workflow file → job → old `runs-on` → new `runs-on` / "kept on
@@ -290,6 +380,9 @@ that must stay GitHub-hosted (including matrix `os:` entries) gets the
    `USE_GITHUB_RUNNER=true` (GitHub runner), and what to look for.
 7. Which agent instruction files you created or changed, and the result of the
    runner-policy check against the current workflows.
+8. Runner images (section 6): the job type label of each job and why, or that none is needed.
+   If an own image is worth it: the Dockerfile, the three steps filled in, and the
+   time per run it should save. If not, one line saying so.
 
 
 commit, pr, merge

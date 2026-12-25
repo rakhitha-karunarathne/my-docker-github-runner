@@ -15,8 +15,8 @@ The per-repo rules are in my single-repo prompt:
 
 Read that file first; it's the **rulebook for every repo**. It covers the
 private-only check, the `runs-on` switch, toolchain setup, `services:` and
-`container:` replacements, Android, the `AGENTS.md` policy, and the
-`runner-policy.yml` guard. If you can't read that path, stop and ask me to
+`container:` replacements, Android, the `AGENTS.md` policy, the
+`runner-policy.yml` guard, and runner images (job type labels, and an image for one repo). If you can't read that path, stop and ask me to
 paste it. Don't improvise the rules. Where this workspace prompt says something
 different (git handling, approval, output), this prompt wins.
 
@@ -57,11 +57,16 @@ different (git handling, approval, output), this prompt wins.
    | # | Path | GitHub repo | Visibility | State | Workflows / jobs | Planned action |
    |---|------|-------------|-----------|-------|------------------|----------------|
 
-   Planned action is one of: `migrate`, `policy-only` (no workflows yet: add only
+   Planned action is one of: `migrate`, `update` (migrated before, but not up to date with the
+   rulebook, for example no job type labels yet), `none: up to date`, `policy-only` (no workflows yet: add only
    `AGENTS.md` + guard so future CI defaults to local), `skip: public`,
    `skip: owner`, `skip: dirty`, `skip: no GitHub remote`, `skip: error <msg>`.
    List the jobs that will stay GitHub-hosted, with the reason (macOS, Windows,
    ARM, emulator, …).
+
+   Also list, per repo, the job type label each job would get (rulebook section 6), and ask me
+   once which of those images are built on my runners. Name the repos that may be worth an
+   image of their own, with the step times that show it.
 
    Also list the order you'll process repos in. **Callee repos (reusable
    workflows, shared actions) go before their callers**, and note that callers
@@ -69,7 +74,7 @@ different (git handling, approval, output), this prompt wins.
    points at it. Don't change `@ref`s yourself; list them for me.
 
 ## Phase 2: apply (after my OK)
-For each repo marked `migrate` or `policy-only`, in the planned order:
+For each repo marked `migrate`, `update` or `policy-only`, in the planned order:
 1. Re-check rules 1–3 right before touching it (state may have changed).
 2. Create a branch `ci/local-runner` from the repo's **default branch**. If the
    tree is clean and you're on another branch, switch to the default branch
@@ -93,10 +98,13 @@ itself a repo and doesn't already have one, containing:
 2. Per repo: changed files and a short diff summary. Show the full diff only
    when I ask for a specific repo.
 3. **Cross-repo follow-ups:** callee repos to merge first, `@ref`s to update.
-4. **Capacity note:** all repos share one Docker host (8 CPUs, ~13.6 GB RAM,
+4. **Runner images:** for each repo worth its own image, the Dockerfile and the three steps from
+   rulebook section 6. Then one combined `RUNNER_IMAGES` line. Don't write the Dockerfiles to
+   any folder unless I ask.
+5. **Capacity note:** all repos share one Docker host (8 CPUs, ~13.6 GB RAM,
    up to 4 concurrent jobs). Flag repos with heavy jobs (Android/Gradle, large
    Docker builds, long test suites) that might compete.
-5. Then ask me, as one question: commit on these branches? push? open PRs?
+6. Then ask me, as one question: commit on these branches? push? open PRs?
    Do only what I approve, per repo. Use commit message
    `ci: run Linux jobs on local self-hosted runner by default` and add the
    rulebook's test plan to each PR description.

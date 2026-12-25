@@ -139,10 +139,9 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const view = { q: "", sort: "last_requested", order: "desc", offset: 0 };
 let csrf = "", shown = {};
-// The host whose cache is shown: "" is the dispatcher's own machine.
+// The host whose cache is shown: "" is the default one (the dispatcher's own machine, or the first).
 let host = new URLSearchParams(location.search).get("host") || "", localHost = "";
-const remote = () => host && host !== localHost;
-const onHost = path => remote() ? path + (path.includes("?") ? "&" : "?") + "host=" + encodeURIComponent(host) : path;
+const onHost = path => host ? path + (path.includes("?") ? "&" : "?") + "host=" + encodeURIComponent(host) : path;
 
 function size(b) {
   const units = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
@@ -166,8 +165,8 @@ function say(id, text, kind) { $(id).textContent = text || ""; $(id).className =
 let waiting = 0;
 async function api(path, body) {
   if (path.startsWith("/api/cache/")) path = onHost(path);
-  const slow = remote() && path.startsWith("/api/cache/");
-  if (slow && !waiting++) $("asking").textContent = `asking ${host}…`;
+  const slow = path.startsWith("/api/cache/");
+  if (slow && !waiting++) $("asking").textContent = `asking ${host || localHost || "the host"}…`;
   try {
     const r = await fetch(path, body === undefined ? { cache: "no-store" } : {
       method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(body) });
@@ -284,7 +283,7 @@ $("files").addEventListener("click", ev => {
 });
 
 function showHosts(hosts) {
-  const local = hosts.find(h => h.local);
+  const local = hosts.find(h => h.local) || hosts[0];
   localHost = local ? local.id : "";
   if (!hosts.some(h => h.id === host)) host = "";
   if (hosts.length < 2) return;

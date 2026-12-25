@@ -18,6 +18,8 @@ COPY cache_manager.py /usr/local/lib/ldr/cache_manager.py
 # cache, CA (private), CA certificate (public, mounted into runners), cache
 # statistics and settings, and the cache manager's socket (shared with the dispatcher)
 VOLUME ["/var/spool/squid", "/var/lib/ldr-proxy/ca", "/var/lib/ldr-proxy/public", "/var/lib/ldr-proxy/state", "/run/ldr-cache"]
+# The agent's Docker clean-up keeps images with this label.
+LABEL ldr.keep=true
 # 3128: explicit proxy; 3129/3130: intercepted HTTP/HTTPS (gateway only)
 EXPOSE 3128
 ENTRYPOINT ["/entrypoint.sh"]

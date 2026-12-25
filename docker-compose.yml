@@ -1,47 +1,86 @@
 name: gh-private-runner
 
+# What this machine runs is chosen with COMPOSE_PROFILES in .env (deploy.cmd and deploy.sh
+# add it if it is missing):
+#   dispatcher,agent   both: a single machine, or the main one of several
+#   agent              another Docker host of a dispatcher elsewhere
+#   dispatcher         only decides; jobs run on the other hosts
+# Setup of several machines: docs/multi-machine-setup.md.
+
 services:
+  # Talks to GitHub, picks a host for each job, serves the dashboard and the agents.
+  # Starts no containers and has no access to Docker.
   dispatcher:
+    profiles: ["dispatcher"]
     build: ./dispatcher
     image: gh-runner-dispatcher:latest
     restart: unless-stopped
     env_file:
       - path: .env
         required: false
+    environment:
+      COMPOSE_PROFILES: ${COMPOSE_PROFILES:-dispatcher,agent}
+      AGENT_PORT: 8443   # inside the container; see AGENT_PUBLISH_PORT
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
       - ./secrets/tokens:/run/secrets/tokens:ro
-      # Dashboard users file and token signing key. Writable: the dispatcher seeds the default
-      # owner, and users and owners change passwords, two-factor and users in the dashboard.
+      # Dashboard users file and token signing key, hosts and settings. Writable: the
+      # dispatcher seeds the default owner, and owners change these in the dashboard.
       - ./secrets/dashboard:/run/secrets/dashboard
-      # The caching proxy's API (a Unix socket, so no network port): cache management page.
-      - proxy-api:/run/ldr-cache
+      # Gives this machine's own agent its key and the dispatcher's certificate
+      - local-agent:/run/ldr-local-agent
     # Dashboard: published on localhost only, and needs a sign-in.
-    # Agents on other Docker hosts (AGENT_PORT=8443 turns it on): HTTPS with a pinned
-    # certificate and a key per host. Set AGENT_PUBLISH to this machine's LAN address
-    # (or 0.0.0.0 behind a firewall rule for the private network); see
-    # docs/multi-machine-setup.md.
+    # Agents on other machines: HTTPS with a pinned certificate and a key per host. Set
+    # AGENT_PUBLISH to this machine's LAN address (or 0.0.0.0 behind a firewall rule for
+    # the private network); see docs/multi-machine-setup.md.
     ports:
       - "127.0.0.1:${DASHBOARD_PORT:-8080}:${DASHBOARD_PORT:-8080}"
-      - "${AGENT_PUBLISH:-127.0.0.1}:8443:8443"
+      - "${AGENT_PUBLISH:-127.0.0.1}:${AGENT_PUBLISH_PORT:-8443}:8443"
     healthcheck:
       test: ["CMD", "python", "-c", "import os,urllib.request; urllib.request.urlopen('http://localhost:%s/healthz' % os.environ.get('DASHBOARD_PORT','8080'), timeout=5)"]
       interval: 60s
       timeout: 10s
       start_period: 60s
       retries: 3
-    logging:
+    logging: &logging
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
 
+  # Starts and stops the runner containers on this machine for the dispatcher, and reports
+  # this machine's health. No GitHub tokens, no web page, no open port: it calls the dispatcher.
+  agent:
+    profiles: ["agent"]
+    build: ./dispatcher
+    image: gh-runner-dispatcher:latest
+    command: ["python", "-u", "/app/dispatcher.py", "agent"]
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Dispatcher on this machine: it sets this agent up through this volume
+      - local-agent:/run/ldr-local-agent:ro
+      # Dispatcher elsewhere (DISPATCHER_URL): agent.key and dispatcher.crt go here
+      - ./secrets/agent:/run/secrets/agent:ro
+      # The caching proxy's API (a Unix socket, so no network port): cache management page
+      - proxy-api:/run/ldr-cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(time.time() - os.path.getmtime('/tmp/ldr-agent-ok') > 120)"]
+      interval: 60s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    logging: *logging
+
   # Caching HTTP/HTTPS proxy for the runners. Runners send their downloads
-  # through it (the dispatcher finds it by container name on the default bridge
+  # through it (the agent finds it by container name on the default bridge
   # network), so a file is fetched upstream once and then served from here.
   # It is also the runners' network gateway, so web traffic from tools that
   # ignore the proxy variables reaches it too: that needs NET_ADMIN (firewall
   # rules in its own network namespace only) and IP forwarding.
   # Not published on any host port.
   proxy:
+    profiles: ["agent"]
     build: ./proxy
     image: gh-runner-proxy:latest
     container_name: ${RUNNER_NAME_PREFIX:-ldr}-proxy
@@ -61,16 +100,15 @@ services:
       - proxy-ca:/var/lib/ldr-proxy/ca          # CA private key: never leaves this container
       - proxy-cert:/var/lib/ldr-proxy/public    # CA certificate: mounted read-only into runners
       - proxy-state:/var/lib/ldr-proxy/state    # cache statistics and settings
-      - proxy-api:/run/ldr-cache                # API socket: only the dispatcher mounts it too
-    logging:
-      driver: json-file
-      options: { max-size: "10m", max-file: "3" }
+      - proxy-api:/run/ldr-cache                # API socket: only the agent mounts it too
+    logging: *logging
 
   # Docker Hub pull-through mirror on this machine (localhost only). Point Docker
   # at it with "registry-mirrors": ["http://localhost:5000"] in the Docker Engine
   # settings; then each image (mariadb, testcontainers, ...) is pulled from
   # Docker Hub once and every later pull is served from the local copy.
   registry-mirror:
+    profiles: ["agent"]
     image: registry:3
     container_name: ${RUNNER_NAME_PREFIX:-ldr}-registry-mirror
     restart: unless-stopped
@@ -82,18 +120,22 @@ services:
       - "127.0.0.1:${REGISTRY_MIRROR_PORT:-5000}:5000"
     volumes:
       - registry-cache:/var/lib/registry
-    logging:
-      driver: json-file
-      options: { max-size: "10m", max-file: "3" }
+    logging: *logging
 
-  # Build-only: the image the dispatcher starts for each job.
-  # Build with:  docker compose --profile build-only build
+  # Build-only: the image the agent starts for each job.
+  # Build with:  docker compose build runner-image
   runner-image:
-    build: ./runner
-    image: gh-runner:latest
+    build:
+      context: ./runner
+      args:
+        INSTALL_ANDROID: ${INSTALL_ANDROID:-auto}
+        ANDROID_PACKAGES: ${ANDROID_PACKAGES-platform-tools platforms;android-37.0 build-tools;37.0.0}
+    image: ${RUNNER_IMAGE:-gh-runner:latest}
     profiles: ["build-only"]
 
 volumes:
+  local-agent:
+    name: ${RUNNER_NAME_PREFIX:-ldr}-local-agent
   proxy-cache:
     name: ${RUNNER_NAME_PREFIX:-ldr}-proxy-cache
   proxy-ca:

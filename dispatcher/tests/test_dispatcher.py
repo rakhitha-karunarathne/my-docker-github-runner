@@ -65,16 +65,28 @@ def bare_dispatcher(repos=None):
     """A Dispatcher without __init__ (which talks to Docker and GitHub)."""
     d = object.__new__(D.Dispatcher)
     d.ghs = {}
-    d.dk = mock.Mock()
-    d.dk.containers.list.return_value = []
     d.repos = repos or {}
     d.last_refresh = time.time()
     d.repo_state, d.pushed_at, d.next_poll, d.hot_until, d.active_runs = {}, {}, {}, {}, {}
     d.prev_local, d.recent = {}, deque(maxlen=30)
     d.pending_deletes = deque()
     d.agents = D.Agents(NO_AGENTS_FILE)
+    d.queued_since = {}
     d.snapshot = {"generated_at": 0}
     return d
+
+
+def with_host(d, containers=(), max_runners=4, hid="box", **info):
+    """Give dispatcher `d` one online host with these runners (as its agent reports them)."""
+    d.agents.config = lambda: {hid: {"key_sha256": "0" * 64, "max_runners": max_runners, "drain": False,
+                                     "runner_memory": None, "runner_cpus": None}}
+    d.agents.sync(hid, dict({"image": True, "containers": list(containers)}, **info))
+    return d
+
+
+def reported(name="ldr-r-1", repo="o/r", rid="42", age=0.0):
+    return {"name": name, "status": "running", "owner": "o", "repo": repo, "runner_id": rid,
+            "created": time.time() - age, "cache_slot": "0"}
 
 
 # --------------------------------------------------------------------------- private-only rule
@@ -176,49 +188,129 @@ class ScanRepo(unittest.TestCase):
 
 
 class HandleRepo(unittest.TestCase):
-    def _setup(self, n_queued, idle_runners=0):
+    def _setup(self, n_queued, idle_runners=0, slots=4):
         now = time.time()
-        d = bare_dispatcher()
+        d = with_host(bare_dispatcher(), max_runners=slots, containers=[
+            reported(f"ldr-r-{i}", rid=str(100 + i)) for i in range(idle_runners)])
         queued = [D.job_record(job(i, created=iso(now - 100 + i)), {"id": 9, "name": "CI"}, "o/r", "o")
                   for i in range(n_queued)]
         d.scan_repo = mock.Mock(return_value=queued)
         runners = [{"id": 100 + i, "name": f"ldr-r-{i}", "busy": False} for i in range(idle_runners)]
-        containers = [mock.Mock(labels={D.L_REPO: "o/r", D.L_RUNNER_ID: str(100 + i)})
-                      for i in range(idle_runners)]
-        d.dk.containers.list.return_value = containers
         gh = FakeGH({"/repos/o/r/actions/runners": {"runners": runners}})
-        d.spawn = mock.Mock(return_value=True)
+        d.spawn = mock.Mock(side_effect=lambda gh, full, host, jtype, image: self._start(d, host))
         return d, gh, queued
+
+    n = 0
+
+    def _start(self, d, host):
+        HandleRepo.n += 1
+        d.agents.queue_start(host, {"op": "start", "name": f"ldr-new-{HandleRepo.n}", "owner": "o",
+                                    "repo": "o/r", "runner_id": f"9{HandleRepo.n}"})
+        return True
 
     def test_spawns_one_runner_per_queued_job_within_capacity(self):
         d, gh, queued = self._setup(n_queued=2)
-        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 2)
+        self.assertEqual(d.handle_repo(gh, "o/r"), 2)
         self.assertEqual(d.spawn.call_count, 2)
         self.assertTrue(all(j["phase"] == "runner starting" for j in queued))
 
     def test_respects_max_runners_and_marks_waiting(self):
-        d, gh, queued = self._setup(n_queued=3)
-        spawned = d.handle_repo(gh, "o/r", active=D.MAX_RUNNERS - 1)
+        d, gh, queued = self._setup(n_queued=3, slots=1)
+        spawned = d.handle_repo(gh, "o/r")
         self.assertEqual(spawned, 1)
         self.assertEqual([j["phase"] for j in queued],
                          ["runner starting", "waiting for free slot", "waiting for free slot"])
 
     def test_idle_runners_count_before_spawning(self):
         d, gh, _ = self._setup(n_queued=2, idle_runners=2)
-        self.assertEqual(d.handle_repo(gh, "o/r", active=2), 0)
+        self.assertEqual(d.handle_repo(gh, "o/r"), 0)
         d.spawn.assert_not_called()
 
     def test_orphan_registrations_deleted(self):
         d, gh, _ = self._setup(n_queued=1)
         gh.routes["/repos/o/r/actions/runners"] = {"runners": [{"id": 555, "name": "ldr-r-x", "busy": False},
                                                               {"id": 556, "name": "someone-else", "busy": False}]}
-        d.handle_repo(gh, "o/r", active=0)
+        d.handle_repo(gh, "o/r")
         self.assertEqual(gh.deleted, [("o/r", 555)])
 
     def test_nothing_queued_skips_runner_lookup(self):
         d, gh, _ = self._setup(n_queued=0)
-        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 0)
+        self.assertEqual(d.handle_repo(gh, "o/r"), 0)
         self.assertNotIn("/repos/o/r/actions/runners", gh.calls)
+
+
+    def test_waits_for_hosts_to_report_after_a_restart(self):
+        d, gh, queued = self._setup(n_queued=1)
+        gh.routes["/repos/o/r/actions/runners"] = {"runners": [{"id": 5, "name": "ldr-r-x", "busy": False}]}
+        d.agents.hosts.clear()                                     # started, no agent has synced yet
+        self.assertEqual(d.handle_repo(gh, "o/r"), 0)
+        self.assertEqual((gh.deleted, queued[0]["phase"]), ([], "waiting for hosts"))
+        d.agents.started_at -= D.AGENT_OFFLINE_SECONDS             # still silent: it is offline
+        d.handle_repo(gh, "o/r")
+        self.assertEqual((gh.deleted, queued[0]["phase"]), ([("o/r", 5)], "waiting for free slot"))
+
+
+class ClaimDelay(unittest.TestCase):
+    """Several dispatchers on one repo: this one leaves jobs to the others for a while."""
+
+    def run_with(self, labels, waited, runners=(), delay=120, now_labels=("x64",), slots=4):
+        d, gh, _ = HandleRepo._setup(HandleRepo(), n_queued=0, slots=slots)
+        jobs = [D.job_record(job(i, labels=l), {"id": 9}, "o/r", "o") for i, l in enumerate(labels)]
+        d.scan_repo = mock.Mock(return_value=jobs)
+        gh.routes["/repos/o/r/actions/runners"] = {"runners": list(runners)}
+        d.queued_since = {"o/r": {i: time.time() - waited for i in range(len(jobs))}} if waited else {}
+        with mock.patch.object(D, "CLAIM_DELAY_SECONDS", delay), \
+             mock.patch.object(D, "CLAIM_NOW_LABELS", set(now_labels)):
+            return d.handle_repo(gh, "o/r"), [j["phase"] for j in jobs], d
+
+    ANY, X64 = ("self-hosted", "local-docker"), ("self-hosted", "local-docker", "X64")
+
+    def other(self, labels=("self-hosted", "Linux", "arm64", "local-docker"), **kw):
+        return dict({"id": 7, "name": "opi-r-1", "busy": False, "status": "online",
+                     "labels": [{"name": l} for l in labels]}, **kw)
+
+    def test_off_by_default(self):
+        self.assertEqual((D.CLAIM_DELAY_SECONDS, D.CLAIM_NOW_LABELS), (0, set()))
+        n, phases, _ = self.run_with([self.ANY], 0, [self.other()], delay=0)
+        self.assertEqual((n, phases), (1, ["runner starting"]))
+
+    def test_waits_then_takes_the_job(self):
+        n, phases, d = self.run_with([self.ANY], 0)
+        self.assertEqual((n, phases), (0, ["waiting for another dispatcher"]))
+        self.assertEqual(list(d.queued_since["o/r"]), [0])
+        self.assertEqual(self.run_with([self.ANY], 60)[0], 0)
+        n, phases, _ = self.run_with([self.ANY], 121)
+        self.assertEqual((n, phases), (1, ["runner starting"]))
+
+    def test_jobs_only_we_can_take_do_not_wait(self):
+        n, phases, _ = self.run_with([self.ANY, self.X64], 0)
+        self.assertEqual((n, phases), (1, ["waiting for another dispatcher", "runner starting"]))
+
+    def test_left_to_an_idle_runner_of_the_other_dispatcher(self):
+        n, phases, _ = self.run_with([self.ANY], 121, [self.other()])
+        self.assertEqual((n, phases), (0, ["waiting for another dispatcher"]))
+        self.assertEqual(self.run_with([self.ANY, self.ANY], 121, [self.other()])[0], 1)   # covers one job
+        for useless in (self.other(busy=True), self.other(status="offline"), self.other(labels=("self-hosted",))):
+            self.assertEqual(self.run_with([self.ANY], 121, [useless])[0], 1, useless)
+
+    def test_finished_and_taken_jobs_are_forgotten(self):
+        _, _, d = self.run_with([self.ANY], 60)
+        d.scan_repo = mock.Mock(return_value=[])
+        d.handle_repo(FakeGH(), "o/r")
+        self.assertEqual(d.queued_since, {})
+
+
+class ConfigProblems(unittest.TestCase):
+    def test_defaults_are_fine(self):
+        self.assertEqual(D.config_problems(), [])
+
+    def test_each_problem_names_its_setting(self):
+        for name, value in [("REQUIRED_LABEL", "nope"), ("CLAIM_DELAY_SECONDS", -1),
+                            ("MAX_RUNNERS", 99), ("DISK_WARN_PERCENT", 0), ("HOST_NAME", "My Host")]:
+            with mock.patch.object(D, name, value):
+                problems = D.config_problems()
+            self.assertEqual(len(problems), 1, name)
+            self.assertIn(name, problems[0])
 
 
 class Spawn(unittest.TestCase):
@@ -228,9 +320,8 @@ class Spawn(unittest.TestCase):
         gh = FakeGH()
         gh.repo_fresh = mock.Mock(return_value=(200, {"private": False, "visibility": "public"}))
         gh.post = mock.Mock()
-        self.assertFalse(d.spawn(gh, "o/r"))
+        self.assertFalse(d.spawn(gh, "o/r", "box"))
         gh.post.assert_not_called()
-        d.dk.containers.run.assert_not_called()
         self.assertEqual(d.repos["o"], [])
         self.assertEqual(D.EVENTS[0]["repo"], "o/r")
 
@@ -239,30 +330,35 @@ class Spawn(unittest.TestCase):
         gh = FakeGH()
         gh.repo_fresh = mock.Mock(return_value=(500, None))
         gh.post = mock.Mock()
-        self.assertFalse(d.spawn(gh, "o/r"))
+        self.assertFalse(d.spawn(gh, "o/r", "box"))
         gh.post.assert_not_called()
 
-    def test_private_repo_starts_container_without_token(self):
-        d = bare_dispatcher(repos={"o": ["o/r"]})
-        d.sock_gid = 0
-        gh = FakeGH()
-        gh.repo_fresh = mock.Mock(return_value=(200, {"private": True, "visibility": "private"}))
-        gh.post = mock.Mock(return_value={"runner": {"id": 42}, "encoded_jit_config": "JIT"})
-        self.assertTrue(d.spawn(gh, "o/r"))
-        kwargs = d.dk.containers.run.call_args.kwargs
+
+class StartRunner(unittest.TestCase):
+    """What an agent does to start one runner on its Docker host."""
+
+    @staticmethod
+    def start(dk, limits=None):
+        return D.start_runner(dk, 0, "o", "o/r", "ldr-r-1", 42, "JIT", limits or {})
+
+    @staticmethod
+    def docker(containers=()):
+        dk = mock.Mock()
+        dk.containers.list.return_value = list(containers)
+        return dk
+
+    def test_container_gets_the_jit_config_and_labels(self):
+        dk = self.docker()
+        self.start(dk, {"mem_limit": "4g"})
+        kwargs = dk.containers.create.call_args.kwargs
         self.assertEqual(kwargs["environment"], {"JIT_CONFIG": "JIT"})
-        self.assertEqual(kwargs["labels"][D.L_RUNNER_ID], "42")
-        self.assertEqual(kwargs["labels"][D.L_REPO], "o/r")
+        self.assertEqual((kwargs["labels"][D.L_RUNNER_ID], kwargs["labels"][D.L_REPO]), ("42", "o/r"))
+        self.assertEqual(kwargs["mem_limit"], "4g")
 
     def _spawn_with(self, containers):
-        d = bare_dispatcher(repos={"o": ["o/r"]})
-        d.sock_gid = 0
-        d.dk.containers.list.return_value = containers
-        gh = FakeGH()
-        gh.repo_fresh = mock.Mock(return_value=(200, {"private": True, "visibility": "private"}))
-        gh.post = mock.Mock(return_value={"runner": {"id": 42}, "encoded_jit_config": "JIT"})
-        self.assertTrue(d.spawn(gh, "o/r"))
-        return d.dk.containers.run.call_args.kwargs
+        dk = self.docker(containers)
+        self.start(dk)
+        return dk.containers.create.call_args.kwargs
 
     def test_mounts_cache_volumes_of_lowest_free_slot_of_the_repo(self):
         held = [mock.Mock(labels={D.L_REPO: "o/r", D.L_CACHE_SLOT: "0"}),
@@ -305,22 +401,18 @@ class Spawn(unittest.TestCase):
         return c
 
     def _spawn_with_proxy(self, proxy):
-        d = bare_dispatcher(repos={"o": ["o/r"]})
-        d.sock_gid = 0
-        d.dk.containers.get.return_value = proxy
+        dk = self.docker()
+        dk.containers.get.return_value = proxy
         runner = mock.Mock(id="runner-id")
         runner.name = "runner"
-        d.dk.containers.run.side_effect = [runner, b""]
-        gh = FakeGH()
-        gh.repo_fresh = mock.Mock(return_value=(200, {"private": True, "visibility": "private"}))
-        gh.post = mock.Mock(return_value={"runner": {"id": 42}, "encoded_jit_config": "JIT"})
-        self.assertTrue(d.spawn(gh, "o/r"))
-        return d
+        dk.containers.create.return_value = runner
+        self.start(dk)
+        return dk
 
     def test_runner_uses_running_caching_proxy_as_gateway(self):
-        d = self._spawn_with_proxy(self._proxy())
-        d.dk.containers.get.assert_called_with(D.CACHE_PROXY_CONTAINER)
-        first, helper = d.dk.containers.run.call_args_list
+        dk = self._spawn_with_proxy(self._proxy())
+        dk.containers.get.assert_called_with(D.CACHE_PROXY_CONTAINER)
+        first, helper = dk.containers.create.call_args, dk.containers.run.call_args
         self.assertEqual(first.kwargs["environment"],
                          {"JIT_CONFIG": "JIT", "LDR_PROXY": "http://172.17.0.9:3128",
                           "LDR_GATEWAY": "172.17.0.9"})
@@ -336,37 +428,33 @@ class Spawn(unittest.TestCase):
         self.assertTrue(helper.kwargs["remove"])
 
     def test_no_gateway_when_proxy_has_not_set_it_up(self):
-        d = self._spawn_with_proxy(self._proxy(gateway=False))
-        self.assertEqual(d.dk.containers.run.call_count, 1)
-        env = d.dk.containers.run.call_args.kwargs["environment"]
+        dk = self._spawn_with_proxy(self._proxy(gateway=False))
+        dk.containers.run.assert_not_called()
+        env = dk.containers.create.call_args.kwargs["environment"]
         self.assertEqual(env["LDR_PROXY"], "http://172.17.0.9:3128")
         self.assertNotIn("LDR_GATEWAY", env)
 
     def test_gateway_can_be_turned_off(self):
         with mock.patch.object(D, "CACHE_PROXY_GATEWAY", False):
-            d = self._spawn_with_proxy(self._proxy())
-        self.assertEqual(d.dk.containers.run.call_count, 1)
-        self.assertNotIn("LDR_GATEWAY", d.dk.containers.run.call_args.kwargs["environment"])
+            dk = self._spawn_with_proxy(self._proxy())
+        dk.containers.run.assert_not_called()
+        self.assertNotIn("LDR_GATEWAY", dk.containers.create.call_args.kwargs["environment"])
 
     def test_runner_kept_when_routing_fails(self):
-        d = bare_dispatcher(repos={"o": ["o/r"]})
-        d.sock_gid = 0
-        d.dk.containers.get.return_value = self._proxy()
-        d.dk.containers.run.side_effect = [mock.Mock(id="r"), RuntimeError("no NET_ADMIN")]
-        gh = FakeGH()
-        gh.repo_fresh = mock.Mock(return_value=(200, {"private": True, "visibility": "private"}))
-        gh.post = mock.Mock(return_value={"runner": {"id": 42}, "encoded_jit_config": "JIT"})
-        gh.delete_runner = mock.Mock()
-        self.assertTrue(d.spawn(gh, "o/r"))
-        gh.delete_runner.assert_not_called()
+        dk = self.docker()
+        dk.containers.get.return_value = self._proxy()
+        runner = mock.Mock(id="r")
+        dk.containers.create.return_value = runner
+        dk.containers.run.side_effect = RuntimeError("no NET_ADMIN")
+        self.assertIs(self.start(dk), runner)
 
     def test_runner_starts_without_proxy_that_is_missing_or_stopped(self):
         for get in (mock.Mock(side_effect=RuntimeError("no such container")),
                     mock.Mock(return_value=self._proxy(status="exited")),
                     mock.Mock(return_value=self._proxy(ip=""))):
-            d = bare_dispatcher(repos={"o": ["o/r"]})
-            d.dk.containers.get = get
-            self.assertIsNone(D.cache_proxy(d.dk))
+            dk = self.docker()
+            dk.containers.get = get
+            self.assertIsNone(D.cache_proxy(dk))
 
     def test_caching_proxy_can_be_turned_off(self):
         with mock.patch.object(D, "CACHE_PROXY", False), \
@@ -374,17 +462,6 @@ class Spawn(unittest.TestCase):
             kwargs = self._spawn_with([])
         self.assertNotIn("LDR_PROXY", kwargs["environment"])
         self.assertNotIn(D.CACHE_PROXY_CERT_VOLUME, kwargs["volumes"])
-
-    def test_registration_removed_if_container_fails(self):
-        d = bare_dispatcher()
-        d.sock_gid = 0
-        d.dk.containers.run.side_effect = RuntimeError("docker down")
-        gh = FakeGH()
-        gh.repo_fresh = mock.Mock(return_value=(200, {"private": True, "visibility": "private"}))
-        gh.post = mock.Mock(return_value={"runner": {"id": 42}, "encoded_jit_config": "JIT"})
-        with self.assertRaises(RuntimeError):
-            d.spawn(gh, "o/r")
-        self.assertEqual(gh.deleted, [("o/r", 42)])
 
 
 # --------------------------------------------------------------------------- adaptive polling
@@ -457,36 +534,23 @@ class TrackFinished(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- force kill
-def runner_container(name="ldr-r-abc", repo="o/r", rid="42"):
-    c = mock.Mock(labels={D.L_APP: D.NAME_PREFIX, D.L_REPO: repo, D.L_RUNNER_ID: rid, D.L_OWNER: "o"})
-    c.name = name
-    return c
-
-
 class ForceKill(unittest.TestCase):
-    def test_kills_matching_container_and_queues_deregistration(self):
-        c = runner_container()
-        dk = mock.Mock()
-        dk.containers.list.return_value = [runner_container("ldr-r-abcd"), c]
+    def test_kills_through_the_agent_and_queues_deregistration(self):
+        d = with_host(bare_dispatcher(), [reported("ldr-r-abcd", rid="1"), reported("ldr-r-abc")])
         pending = deque()
-        code, _ = D.force_kill_runner(dk, "ldr-r-abc", pending)
-        self.assertEqual(code, 200)
-        c.kill.assert_called_once()
+        self.assertEqual(d.agents.force_kill("ldr-r-abc", pending, "alice")[0], 200)
+        self.assertEqual(d.agents.hosts["box"].commands, [{"op": "kill", "name": "ldr-r-abc"}])
         self.assertEqual(list(pending), [("o", "o/r", "42")])
-        self.assertIn("force-killed", D.EVENTS[0]["message"])
-        # only containers carrying our label are considered
-        self.assertEqual(dk.containers.list.call_args.kwargs["filters"], {"label": f"{D.L_APP}={D.NAME_PREFIX}"})
+        self.assertIn("force-killed by alice", D.EVENTS[0]["message"])
 
     def test_exact_name_only(self):
-        dk = mock.Mock()
-        dk.containers.list.return_value = [runner_container("ldr-r-abcd")]
-        self.assertEqual(D.force_kill_runner(dk, "ldr-r-abc", deque())[0], 404)
+        d = with_host(bare_dispatcher(), [reported("ldr-r-abcd")])
+        self.assertEqual(d.agents.force_kill("ldr-r-abc", deque())[0], 404)
 
     def test_invalid_names_rejected(self):
-        dk = mock.Mock()
+        d = with_host(bare_dispatcher())
         for bad in ["", "../x", "a b", "x;rm", "-x", "a" * 200]:
-            self.assertEqual(D.force_kill_runner(dk, bad, deque())[0], 400, bad)
-        dk.containers.list.assert_not_called()
+            self.assertEqual(d.agents.force_kill(bad, deque())[0], 400, bad)
 
     def test_reap_processes_pending_deregistrations(self):
         d = bare_dispatcher()
@@ -869,7 +933,6 @@ class RuntimeSettings(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / "settings.json"
         self.patches = [mock.patch.object(D, "DASHBOARD_SETTINGS_FILE", self.path),
-                        mock.patch.object(D, "MAX_RUNNERS", 4),
                         mock.patch.object(D, "RUNNER_MEMORY", "4g"),
                         mock.patch.object(D, "RUNNER_CPUS", "")]
         for p in self.patches:
@@ -881,57 +944,48 @@ class RuntimeSettings(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_environment_values_are_the_defaults(self):
-        self.assertEqual((D.max_runners(), D.setting("runner_memory"), D.setting("runner_cpus")), (4, "4g", ""))
+        self.assertEqual((D.setting("runner_memory"), D.setting("runner_cpus")), ("4g", ""))
         self.assertEqual(D.runner_limits(), {"mem_limit": "4g"})
         view = D.runner_settings()["settings"]
         self.assertFalse(any(v["overridden"] for v in view.values()))
 
     def test_overrides_win_and_reset_goes_back_to_default(self):
-        code, out = D.update_settings("alice", {"max_runners": 2, "runner_memory": "512M", "runner_cpus": "1.50"})
+        code, out = D.update_settings("alice", {"runner_memory": "512M", "runner_cpus": "1.50"})
         self.assertEqual(code, 200, out)
-        self.assertEqual((D.max_runners(), D.setting("runner_memory"), D.setting("runner_cpus")), (2, "512m", "1.5"))
+        self.assertEqual((D.setting("runner_memory"), D.setting("runner_cpus")), ("512m", "1.5"))
         self.assertEqual(D.runner_limits(), {"mem_limit": "512m", "nano_cpus": 1_500_000_000})
-        self.assertTrue(out["settings"]["max_runners"]["overridden"])
-        self.assertEqual(D.update_settings("alice", {"max_runners": None})[0], 200)
-        self.assertEqual(D.max_runners(), 4)
-        self.assertEqual(D.setting("runner_memory"), "512m")      # other overrides stay
+        self.assertTrue(out["settings"]["runner_memory"]["overridden"])
+        self.assertEqual(D.update_settings("alice", {"runner_memory": None})[0], 200)
+        self.assertEqual(D.setting("runner_memory"), "4g")
+        self.assertEqual(D.setting("runner_cpus"), "1.5")      # other overrides stay
+
+    def test_a_hosts_own_limits_come_first(self):
+        D.update_settings("alice", {"runner_cpus": "2"})
+        self.assertEqual(D.runner_limits({"runner_memory": None, "runner_cpus": None}),
+                         {"mem_limit": "4g", "nano_cpus": 2_000_000_000})
+        self.assertEqual(D.runner_limits({"runner_memory": "", "runner_cpus": "4"}), {"nano_cpus": 4_000_000_000})
 
     def test_empty_means_no_limit_even_if_the_default_has_one(self):
         self.assertEqual(D.update_settings("alice", {"runner_memory": ""})[0], 200)
         self.assertEqual(D.runner_limits(), {})
         self.assertTrue(D.runner_settings()["settings"]["runner_memory"]["overridden"])
 
-    def test_zero_runners_pauses(self):
-        self.assertEqual(D.update_settings("alice", {"max_runners": 0})[0], 200)
-        self.assertEqual(D.max_runners(), 0)
-
     def test_invalid_values_save_nothing(self):
-        for bad in [{"max_runners": -1}, {"max_runners": 65}, {"max_runners": 1.5}, {"max_runners": True},
-                    {"max_runners": "3"}, {"runner_memory": "lots"}, {"runner_memory": "1m"},
+        for bad in [{"max_runners": 2}, {"runner_memory": "lots"}, {"runner_memory": "1m"},
                     {"runner_cpus": "0"}, {"runner_cpus": "two"}, {"nope": 1}, {},
-                    {"max_runners": 2, "runner_cpus": "-1"}]:
+                    {"runner_memory": "2g", "runner_cpus": "-1"}]:
             self.assertEqual(D.update_settings("alice", bad)[0], 400, bad)
         self.assertFalse(self.path.exists())
 
     def test_bad_file_falls_back_to_defaults(self):
         self.path.write_text("{not json")
-        self.assertEqual(D.max_runners(), 4)
-        self.path.write_text(json.dumps({"max_runners": 999, "runner_memory": "x"}))
-        self.assertEqual((D.max_runners(), D.setting("runner_memory")), (4, "4g"))
+        self.assertEqual(D.setting("runner_memory"), "4g")
+        self.path.write_text(json.dumps({"runner_memory": "x"}))
+        self.assertEqual(D.setting("runner_memory"), "4g")
 
     def test_unwritable_file_reports_error(self):
         with mock.patch.object(D, "save_settings", side_effect=OSError("read-only file system")):
-            self.assertEqual(D.update_settings("alice", {"max_runners": 2})[0], 500)
-
-    def test_dispatch_uses_the_limit_in_force(self):
-        D.update_settings("alice", {"max_runners": 1})
-        d, gh, queued = HandleRepo._setup(HandleRepo(), n_queued=3)
-        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 1)
-        D.update_settings("alice", {"max_runners": 0})
-        d, gh, queued = HandleRepo._setup(HandleRepo(), n_queued=2)
-        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 0)
-        self.assertTrue(all(j["phase"] == "waiting for free slot" for j in queued))
-
+            self.assertEqual(D.update_settings("alice", {"runner_cpus": "2"})[0], 500)
 
     def test_pause_stops_new_runners_and_survives_reset(self):
         self.assertFalse(D.paused())
@@ -940,15 +994,15 @@ class RuntimeSettings(unittest.TestCase):
         self.assertTrue(out["paused"])
         self.assertIn("paused new jobs", D.EVENTS[0]["message"])
         d, gh, queued = HandleRepo._setup(HandleRepo(), n_queued=2)
-        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 0)
+        self.assertEqual(d.handle_repo(gh, "o/r"), 0)
         d.spawn.assert_not_called()
         self.assertTrue(all(j["phase"] == "paused" for j in queued))
         # "Reset all to defaults" only resets the limits
-        D.update_settings("alice", {"max_runners": None, "runner_memory": None, "runner_cpus": None})
+        D.update_settings("alice", {"runner_memory": None, "runner_cpus": None})
         self.assertTrue(D.paused())
         self.assertEqual(D.update_settings("alice", {"paused": False})[0], 200)
         d, gh, _ = HandleRepo._setup(HandleRepo(), n_queued=2)
-        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 2)
+        self.assertEqual(d.handle_repo(gh, "o/r"), 2)
 
     def test_pause_must_be_a_boolean(self):
         for bad in ["true", 1, 0, "yes"]:
@@ -960,12 +1014,9 @@ class RuntimeSettings(unittest.TestCase):
         gh = FakeGH()
         gh._req = mock.Mock(return_value=mock.Mock(status_code=200, ok=True, json=lambda: {"busy": busy}))
         d.ghs = {"o": gh}
-        c = mock.Mock(status="running", labels={D.L_REPO: "o/r", D.L_RUNNER_ID: "42", D.L_OWNER: "o",
-                                                D.L_CREATED: str(time.time() - age)})
-        d.dk.containers.list.return_value = [c]
-        with mock.patch.object(D, "kill_container") as kill:
-            d.reap()
-        return kill.called, gh.deleted
+        with_host(d, [reported(age=age)])
+        d.reap()
+        return bool(d.agents.hosts["box"].commands), gh.deleted
 
     def test_paused_reap_removes_runners_that_have_not_taken_a_job(self):
         self.assertEqual(self._reap_one(age=120, busy=False), (False, []))   # not paused: 15 min timeout
@@ -989,9 +1040,6 @@ class Dashboard(unittest.TestCase):
                        mock.patch.object(D, "DASHBOARD_JWT_KEY_FILE", Path(cls.tmp.name) / "jwt.key"),
                        mock.patch.object(D, "DASHBOARD_SETTINGS_FILE", Path(cls.tmp.name) / "settings.json"),
                        mock.patch.object(D, "AGENTS_FILE", Path(cls.tmp.name) / "agents.json")]
-        cls.dk = mock.Mock()
-        cls.dk.containers.list.return_value = [runner_container("ldr-r-live")]
-        cls.patches.append(mock.patch.object(D.docker, "from_env", return_value=cls.dk))
         for p in cls.patches:
             p.start()
         fake = mock.Mock()
@@ -1155,7 +1203,13 @@ class Dashboard(unittest.TestCase):
     def test_kill_requires_json(self):
         self.assertEqual(self.post({"container": "ldr-r-live"}, token=self.status()["csrf"], ctype="text/plain")[0], 415)
 
+    def host(self, hid="dell", containers=()):
+        D.save_agents_config({hid: {"key_sha256": D.key_hash("k"), "max_runners": 2, "drain": False}})
+        self.fake.agents.hosts.clear()
+        self.fake.agents.sync(hid, {"containers": list(containers)})
+
     def test_kill_succeeds_with_token_and_records_user(self):
+        self.host(containers=[reported("ldr-r-live")])
         code, body = self.post({"container": "ldr-r-live"}, token=self.status()["csrf"],
                                origin=f"http://localhost:{self.port}")
         self.assertEqual(code, 200, body)
@@ -1181,7 +1235,23 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(code, 200, body)
         self.assertEqual(self.call(self.cookie, "/api/hosts", {"host": "dell", "drain": True})[0], 200)
         self.assertEqual(D.load_agents_config()["dell"], {"key_sha256": D.key_hash("k"), "max_runners": 3,
-                                                          "drain": True})
+                                                          "drain": True, "runner_memory": None,
+                                                          "runner_cpus": None})
+
+    def test_adding_a_host_and_running_actions_is_owner_only(self):
+        self.host()
+        bob = self.login_cookie("bob", PASSWORD)
+        with mock.patch.object(D, "host_setup", return_value={"key": "K"}), \
+             mock.patch.object(self.fake.agents, "action_request", return_value=(200, {"text": "hi"})) as run:
+            self.assertEqual(self.call(bob, "/api/hosts", {"host": "nuc", "action": "add"})[0], 403)
+            self.assertEqual(self.call(bob, "/api/hosts/run", {"host": "dell", "action": "logs"})[0], 403)
+            run.assert_not_called()
+            code, out, _ = self.call(self.cookie, "/api/hosts", {"host": "nuc", "action": "add"})
+            self.assertEqual((code, out["setup"]), (200, {"key": "K"}))
+            code, out, _ = self.call(self.cookie, "/api/hosts/run", {"host": "dell", "action": "logs", "of": "proxy"})
+            self.assertEqual((code, out), (200, {"text": "hi"}))
+            run.assert_called_once_with("dell", "logs", {"of": "proxy"})
+            self.assertEqual(self.call(self.cookie, "/api/hosts/run", {"host": "dell", "action": "sh"})[0], 400)
 
     def test_change_password_end_to_end(self):
         mine, elsewhere = self.login_cookie("carol", PASSWORD), self.login_cookie("carol", PASSWORD)
@@ -1249,10 +1319,11 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(self.get("/cache", cookie=None)[0], 303)
         self.assertEqual(self.get("/api/cache/status", cookie=None)[0], 401)
         self.assertIn(b"Cache management", self.get("/cache", cookie=bob)[1])
-        with mock.patch.object(D, "cache_api", return_value=(200, {"files": 2, "bytes": 5})) as api:
+        self.host()
+        with mock.patch.object(self.fake.agents, "cache_request", return_value=(200, {"files": 2, "bytes": 5})) as api:
             for path in ("status", "entries?q=a%20b&sort=size", "settings"):
                 self.assertEqual(self.get(f"/api/cache/{path}", cookie=bob)[0], 200)
-                api.assert_called_with("GET", f"/v1/{path}")
+                api.assert_called_with("dell", "GET", f"/v1/{path}", None)    # no host given: the first one
             api.reset_mock()
             for path in ("settings", "cleanup"):
                 self.assertEqual(self.call(bob, f"/api/cache/{path}", {"max_mb": 500})[0], 403)
@@ -1260,9 +1331,9 @@ class Dashboard(unittest.TestCase):
             api.assert_not_called()
             with mock.patch.object(D, "add_event") as event:
                 self.assertEqual(self.call(self.cookie, "/api/cache/settings", {"max_mb": 500})[0], 200)
-                api.assert_called_with("PUT", "/v1/settings", {"max_mb": 500})
+                api.assert_called_with("dell", "PUT", "/v1/settings", {"max_mb": 500})
                 self.assertEqual(self.call(self.cookie, "/api/cache/cleanup", {"older_than_days": 3})[0], 200)
-                self.assertEqual(api.call_args[0][:2], ("POST", "/v1/cleanup"))
+                self.assertEqual(api.call_args[0][:3], ("dell", "POST", "/v1/cleanup"))
                 self.assertEqual(event.call_count, 2)
                 api.return_value = (200, {"files": 2, "bytes": 5, "dry_run": True})
                 self.call(self.cookie, "/api/cache/cleanup", {"older_than_days": 3, "dry_run": True})
@@ -1270,15 +1341,13 @@ class Dashboard(unittest.TestCase):
                 self.assertEqual(self.call(self.cookie, "/api/cache/settings", {"max_mb": 1})[0], 400)
                 self.assertEqual(event.call_count, 2)  # nothing changed, nothing recorded
 
-    def test_cache_api_for_another_host_goes_through_its_agent(self):
+    def test_cache_api_for_a_chosen_host(self):
+        self.host()
         bob = self.login_cookie("bob", PASSWORD)
-        with mock.patch.object(self.fake.agents, "cache_request", return_value=(200, {"files": 1})) as req, \
-             mock.patch.object(D, "cache_api", return_value=(200, {"files": 9})) as local:
+        with mock.patch.object(self.fake.agents, "cache_request", return_value=(200, {"files": 1})) as req:
             code, body, _ = self.get("/api/cache/entries?q=a%20b&host=dell&sort=size", cookie=bob)
             self.assertEqual((code, json.loads(body)), (200, {"files": 1}))
             req.assert_called_with("dell", "GET", "/v1/entries?q=a%20b&sort=size", None)
-            self.assertEqual(self.get(f"/api/cache/status?host={D.HOST_NAME}", cookie=bob)[0], 200)
-            local.assert_called_with("GET", "/v1/status")                  # this machine: its own socket
             self.assertEqual(self.get("/api/cache/status?host=Not%20OK", cookie=bob)[0], 400)
             self.assertEqual(self.call(bob, "/api/cache/settings?host=dell", {"max_mb": 5})[0], 403)
             with mock.patch.object(D, "add_event"):
@@ -1287,26 +1356,30 @@ class Dashboard(unittest.TestCase):
         code, body, _ = self.get("/api/cache/status?host=nuc")             # not configured
         self.assertEqual(code, 400)
 
+    def test_cache_api_without_hosts(self):
+        D.save_agents_config({})
+        self.assertEqual(self.get("/api/cache/status")[0], 503)
+
     @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "needs Unix sockets")
     def test_cache_api_when_the_proxy_is_off(self):
         with mock.patch.object(D, "CACHE_API_SOCKET", self.tmp.name + "/none.sock"):
-            code, body, _ = self.get("/api/cache/status")
+            code, body = D.cache_api("GET", "/v1/status")
         self.assertEqual(code, 503)
-        self.assertIn("isn't running", json.loads(body)["message"])
+        self.assertIn("isn't running", body["message"])
 
     def test_settings_api_is_owner_only_and_validated(self):
         code, body, _ = self.get("/api/settings")
         self.assertEqual(code, 200)
-        self.assertIn("max_runners", json.loads(body)["settings"])
+        self.assertIn("runner_memory", json.loads(body)["settings"])
         bob = self.login_cookie("bob", PASSWORD)
         self.assertEqual(self.get("/api/settings", cookie=bob)[0], 403)
-        self.assertEqual(self.call(bob, "/api/settings", {"max_runners": 1})[0], 403)
-        self.assertEqual(self.call(self.cookie, "/api/settings", {"max_runners": "many"})[0], 400)
-        code, out, _ = self.call(self.cookie, "/api/settings", {"max_runners": 3, "runner_cpus": "2"})
+        self.assertEqual(self.call(bob, "/api/settings", {"runner_cpus": "1"})[0], 403)
+        self.assertEqual(self.call(self.cookie, "/api/settings", {"runner_cpus": "many"})[0], 400)
+        code, out, _ = self.call(self.cookie, "/api/settings", {"runner_memory": "3g", "runner_cpus": "2"})
         self.assertEqual(code, 200, out)
         self.assertEqual(json.loads(self.get("/api/settings")[1])["settings"]["runner_cpus"]["value"], "2")
         self.assertEqual(self.call(self.cookie, "/api/settings",
-                                   {"max_runners": None, "runner_cpus": None})[0], 200)
+                                   {"runner_memory": None, "runner_cpus": None})[0], 200)
         self.assertEqual(self.call(bob, "/api/settings", {"paused": True})[0], 403)
         code, out, _ = self.call(self.cookie, "/api/settings", {"paused": True})
         self.assertEqual(code, 200, out)

@@ -5,7 +5,7 @@ rem
 rem   update-dell.cmd                  copy to the default share below
 rem   update-dell.cmd \\host\share\dir copy somewhere else
 rem
-rem Then, on the Dell, run setup-dell.cmd. The laptop and the Dell must run the
+rem Then, on the Dell, run setup-dell.cmd (or deploy.cmd). The laptop and the Dell must run the
 rem same version, so update the Dell whenever you deploy a new version here.
 rem Before a Dell update, click "drain" for dell in the dashboard and wait for its
 rem running jobs to finish.

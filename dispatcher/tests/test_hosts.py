@@ -62,13 +62,15 @@ class AgentsConfig(TempAgents):
         self.path.write_text(D.json.dumps({"hosts": {
             "dell": {"key_sha256": D.key_hash(KEY), "max_runners": 3},
             "Bad Name": {"key_sha256": D.key_hash(KEY)},
-            D.HOST_NAME: {"key_sha256": D.key_hash(KEY)},          # this machine is not an agent
             "nokey": {"max_runners": 1},
-            "badlimit": {"key_sha256": D.key_hash(KEY), "max_runners": 999, "drain": "yes"}}}))
+            "badlimit": {"key_sha256": D.key_hash(KEY), "max_runners": 999, "drain": "yes",
+                         "runner_memory": "lots", "runner_cpus": "2"}}}))
         cfg = D.load_agents_config()
         self.assertEqual(sorted(cfg), ["badlimit", "dell"])
-        self.assertEqual(cfg["dell"], {"key_sha256": D.key_hash(KEY), "max_runners": 3, "drain": False})
+        self.assertEqual(cfg["dell"], {"key_sha256": D.key_hash(KEY), "max_runners": 3, "drain": False,
+                                       "runner_memory": None, "runner_cpus": None})
         self.assertEqual((cfg["badlimit"]["max_runners"], cfg["badlimit"]["drain"]), (0, False))
+        self.assertEqual((cfg["badlimit"]["runner_memory"], cfg["badlimit"]["runner_cpus"]), (None, "2"))
 
     def test_unreadable_file_means_no_hosts(self):
         self.path.write_text("{nope")
@@ -160,6 +162,126 @@ class AgentsSync(TempAgents):
         self.assertEqual(self.agents.live_runner_ids("o/r", now + D.AGENT_OFFLINE_SECONDS + 1), set())
 
 
+def starting(name="ldr-r-1", rid="11", stage="creating container", **kw):
+    return dict({"name": name, "owner": "o", "repo": "o/r", "runner_id": rid, "stage": stage,
+                 "seconds": 5, "stage_seconds": 5, "cancelled": False}, **kw)
+
+
+class StartProgress(TempAgents):
+    """The dispatcher waits for a start as long as it is reported, and has it cleaned up if not."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure(dell=2)
+        self.t = time.time()
+        self.agents.sync("dell", {"image": True}, now=self.t)
+        self.agents.queue_start("dell", self.start_cmd(), now=self.t)
+        self.agents.sync("dell", {"image": True}, now=self.t)
+
+    def view(self, now):
+        return self.agents.views(now)[0]
+
+    def report(self, after, **r):
+        return self.agents.sync("dell", dict({"image": True}, **r), now=self.t + after)
+
+    def test_reported_start_is_waited_for(self):
+        for after in range(5, D.START_MAX_SECONDS, 20):
+            self.report(after, starting=[starting()])
+            self.agents.expire(self.t + after)
+        self.assertFalse(self.agents.to_delete)
+        now = self.t + after
+        self.assertEqual(self.agents.live_runner_ids("o/r", now), {"11"})
+        self.assertEqual((self.view(now)["busy_slots"], self.view(now)["starting"][0]["stage"]), (1, "creating container"))
+        self.report(after + 1, containers=[view()], results=[{"name": "ldr-r-1", "ok": True}])
+        self.assertEqual((self.view(now)["busy_slots"], self.view(now)["running"]), (1, 1))
+
+    def test_too_long_a_start_is_given_up_and_cleaned_up(self):
+        for after in range(5, D.START_MAX_SECONDS + 1, 20):
+            self.report(after, starting=[starting()])
+        self.agents.expire(self.t + D.START_MAX_SECONDS + 1)
+        self.assertEqual(list(self.agents.to_delete), [("o", "o/r", "11")])
+        out = self.report(D.START_MAX_SECONDS + 2, starting=[starting()])
+        self.assertEqual(out["commands"], [{"op": "kill", "name": "ldr-r-1"}])
+        self.assertIn("still starting", D.EVENTS[0]["message"])
+        now = self.t + D.START_MAX_SECONDS + 3
+        self.report(D.START_MAX_SECONDS + 3, starting=[starting(cancelled=True)])
+        self.assertEqual(self.view(now)["busy_slots"], 1)                   # still busy cleaning up
+        self.assertEqual(self.agents.live_runner_ids("o/r", now), set())    # but no longer counts for the job
+
+    def test_running_container_is_never_given_up_for_being_slow(self):
+        now = self.t + D.START_MAX_SECONDS + 5
+        self.report(D.START_MAX_SECONDS + 5, starting=[starting()], containers=[view()])
+        self.agents.expire(now)
+        self.assertFalse(self.agents.to_delete)
+
+    def test_offline_host_loses_its_start_soon_and_cleans_up_when_back(self):
+        self.report(5, starting=[starting()])
+        self.agents.expire(self.t + 5 + D.AGENT_OFFLINE_SECONDS - 1)
+        self.assertFalse(self.agents.to_delete)
+        self.agents.expire(self.t + 5 + D.AGENT_OFFLINE_SECONDS)
+        self.assertEqual(list(self.agents.to_delete), [("o", "o/r", "11")])
+        self.assertEqual(self.report(500, containers=[view()])["commands"], [{"op": "kill", "name": "ldr-r-1"}])
+
+    def test_kill_is_repeated_until_the_runner_is_gone(self):
+        self.agents.queue_kill("dell", "ldr-r-1")
+        self.assertEqual(len(self.report(1, containers=[view()])["commands"]), 1)
+        self.assertEqual(self.report(2, containers=[view()])["commands"], [])
+        again = 2 + D.KILL_AGAIN_SECONDS
+        self.assertEqual(self.report(again, containers=[view()])["commands"], [{"op": "kill", "name": "ldr-r-1"}])
+        self.assertEqual(self.report(again + 60)["commands"], [])
+
+    def test_restarted_agent_that_lost_a_start(self):
+        self.report(5, starting=[starting()])
+        out = self.report(10)
+        self.assertEqual(out["commands"], [{"op": "kill", "name": "ldr-r-1"}])
+        self.assertEqual(list(self.agents.to_delete), [("o", "o/r", "11")])
+
+    def test_start_that_ends_while_docker_is_busy_is_not_lost(self):
+        self.report(5, starting=[starting()])
+        self.assertEqual(self.report(10, docker=False)["commands"], [])
+        self.assertFalse(self.agents.to_delete)
+        self.report(15, containers=[view()], results=[{"name": "ldr-r-1", "ok": True}])
+        self.assertEqual(self.agents.hosts["dell"].pending, {})
+
+    def test_another_host_is_preferred_after_a_failure(self):
+        D.save_agents_config(host_config(dell=4, nuc=1))
+        now = time.time()
+        self.agents.sync("nuc", {"image": True}, now=now)
+        d = bare_dispatcher()
+        d.agents = self.agents
+        self.agents.sync("dell", {"image": True}, now=now)
+        self.assertEqual(d.pick_host("o/r"), "nuc")              # dell is starting one already
+        self.agents.sync("dell", {"image": True, "results": [{"name": "ldr-r-1", "ok": False, "error": "x"}]}, now=now)
+        self.assertEqual((d.pick_host("o/r"), d.pick_host("o/other")), ("nuc", "dell"))
+        self.agents.sync("nuc", {"image": True, "docker": False}, now=now)      # Docker there doesn't answer
+        self.assertEqual(d.pick_host("o/r"), "dell")                            # better than nowhere
+
+    def test_moved_runner_is_cleaned_up_only_if_deregistered(self):
+        self.report(1, containers=[view()])
+        self.agents.hosts["dell"].last_seen = time.time() - 500     # offline
+        d = bare_dispatcher()
+        d.agents = self.agents
+        d.scan_repo = lambda gh, full: [dict(D.job_record(job(), {"id": 1}, full, "o"), local=True, status="queued")]
+        for answer, kills in ((False, 0), (True, 1)):
+            gh = FakeGH({"/repos/o/r/actions/runners": {"runners": [{"id": 11, "name": "ldr-r-1", "busy": False}]}})
+            gh.delete_runner = mock.Mock(return_value=answer)
+            d.handle_repo(gh, "o/r")
+            self.assertEqual(len(self.agents.hosts["dell"].commands), kills)
+
+    def test_dashboard_shows_and_kills_starts(self):
+        now = time.time()
+        self.agents.sync("dell", {"image": True, "starting": [starting()],
+                                  "containers": [view(status="created"), dict(view("ldr-r-2", rid="12"), job="build", step="Test")]}, now=now)
+        d = bare_dispatcher()
+        d.agents = self.agents
+        d.build_snapshot(0)
+        rows = {c["name"]: c for c in d.snapshot["containers"]}
+        self.assertEqual((rows["ldr-r-1"]["status"], rows["ldr-r-1"]["stage"]), ("starting", "creating container"))
+        self.assertEqual((rows["ldr-r-2"]["job"], rows["ldr-r-2"]["step"]), ("build", "Test"))
+        D.json.dumps(d.snapshot)
+        self.assertEqual(self.agents.force_kill("ldr-r-1", deque(), "alice")[0], 200)
+
+
 # --------------------------------------------------------------------------- choosing a host
 class PickHost(TempAgents):
     def dispatcher(self, **remote):
@@ -170,34 +292,170 @@ class PickHost(TempAgents):
             self.agents.sync(hid, {"image": True, "cache_volumes": vols})
         return d
 
-    def test_only_this_machine_without_agents(self):
-        d = bare_dispatcher()
-        self.assertEqual(d.pick_host("o/r", 0), D.HOST_NAME)
-        self.assertIsNone(d.pick_host("o/r", D.MAX_RUNNERS))
+    def test_no_hosts(self):
+        self.assertIsNone(bare_dispatcher().pick_host("o/r"))
 
-    def test_other_host_when_this_machine_is_full(self):
-        d = self.dispatcher(dell=(2, []))
-        self.assertEqual(d.pick_host("o/r", D.MAX_RUNNERS), "dell")
+    def test_most_free_slots_then_this_machine(self):
+        d = self.dispatcher(**{"dell": (2, []), "nuc": (3, [])})
+        self.assertEqual(d.pick_host("o/r"), "nuc")
+        d = self.dispatcher(**{"dell": (2, []), D.HOST_NAME: (2, [])})
+        self.assertEqual(d.pick_host("o/r"), D.HOST_NAME)
 
-    def test_host_with_the_repos_cache_comes_first(self):
+    def test_least_loaded_host_comes_first_and_the_cache_breaks_ties(self):
         cached = [D.cache_volume("o/r", "gradle", 0)]
-        d = self.dispatcher(dell=(1, cached), nuc=(3, []))
-        self.assertEqual(d.pick_host("o/r", 0), "dell")
-        self.assertEqual(d.pick_host("o/other", D.MAX_RUNNERS - 1), "nuc")   # most free slots
+        d = self.dispatcher(dell=(2, cached), nuc=(3, []))
+        self.assertEqual(d.pick_host("o/r"), "dell")      # both idle
+        self.agents.sync("dell", {"image": True, "cache_volumes": cached, "containers": [view()]})
+        self.assertEqual(d.pick_host("o/r"), "nuc")       # 1 of 2 against 0 of 3
+        self.agents.sync("nuc", {"image": True, "containers": [view("ldr-r-2"), view("ldr-r-3")]})
+        self.assertEqual(d.pick_host("o/r"), "dell")      # 1 of 2 against 2 of 3
+        self.agents.sync("dell", {"image": True, "cache_volumes": cached})
+        self.agents.sync("nuc", {"image": True})
+        self.assertEqual(d.pick_host("o/other"), "nuc")   # most free slots
 
     def test_full_offline_drained_or_imageless_hosts_get_nothing(self):
         d = self.dispatcher(dell=(1, []))
         self.agents.queue_start("dell", self.start_cmd())              # its one slot is taken
-        self.assertIsNone(d.pick_host("o/r", D.MAX_RUNNERS))
+        self.assertIsNone(d.pick_host("o/r"))
         D.save_agents_config(dict(host_config(nuc=2), nuc={**host_config(nuc=2)["nuc"], "drain": True}))
         self.agents.sync("nuc", {"image": True})
-        self.assertIsNone(d.pick_host("o/r", D.MAX_RUNNERS))
+        self.assertIsNone(d.pick_host("o/r"))
         D.save_agents_config(host_config(nuc=2))
         self.agents.sync("nuc", {"image": False})
-        self.assertIsNone(d.pick_host("o/r", D.MAX_RUNNERS))
+        self.assertIsNone(d.pick_host("o/r"))
         self.agents.hosts["nuc"].last_seen = 0
         self.agents.hosts["nuc"].info["image"] = True
-        self.assertIsNone(d.pick_host("o/r", D.MAX_RUNNERS))
+        self.assertIsNone(d.pick_host("o/r"))
+
+    def test_host_with_another_processor_than_the_labels_say_gets_nothing(self):
+        d = self.dispatcher(dell=(2, []))
+        for arch, labels, wrong in [("aarch64", ["local-docker", "x64"], True), ("aarch64", ["local-docker", "ARM64"], False),
+                                    ("x86_64", ["local-docker", "arm64"], True), ("x86_64", ["local-docker", "x64"], False),
+                                    ("aarch64", ["local-docker"], False), ("riscv64", ["x64"], False)]:
+            with mock.patch.object(D, "RUNNER_LABELS", labels):
+                self.agents.sync("dell", {"image": True, "stats": {"arch": arch}})
+                self.assertEqual(self.agents.views()[0]["wrong_arch"], wrong, (arch, labels))
+                self.assertEqual(d.pick_host("o/r"), None if wrong else "dell")
+
+
+class RunnerImages(TempAgents):
+    """Images per job type and per repo; everything else keeps using the standard image."""
+    RULES = [{"repo": "O/R", "type": "backend", "image": "shop-backend"}, {"repo": "o/r", "type": "", "image": "shop"},
+             {"repo": "o/x", "type": "special", "image": ""}]
+
+    def setUp(self):
+        super().setUp()
+        self.configure(big=4, pi=4)
+        self.agents.sync("big", {"image": True, "images": {"android": 5, "frontend": 5}})
+        self.agents.sync("pi", {"image": True, "images": {"frontend": 5, "Bad Name": 1, "x": "no"}})
+        self.d = bare_dispatcher(repos={"o": ["o/r"]})
+        self.d.agents = self.agents
+        self.gh = FakeGH({"/repos/o/r/actions/runners": {"runners": []}})
+        self.gh.repo_fresh = mock.Mock(return_value=(200, {"private": True, "visibility": "private"}))
+        self.ids = iter(range(50, 99))
+        self.gh.post = mock.Mock(side_effect=lambda p, b: {"runner": {"id": next(self.ids)}, "encoded_jit_config": "J"})
+
+    def jobs(self, *extra, runners=(), rules=()):
+        """Handle one queued job per given extra label ("" for none). Returns the jobs."""
+        if rules:
+            D.update_settings("alice", {"image_rules": list(rules)})
+        types = self.agents.job_types("o/r", D.setting("image_rules"))
+        out = [D.job_record(dict(job(i, created=iso(time.time() - 50 + i)), labels=["self-hosted", "local-docker"] + ([x] if x else [])),
+                            {"id": 1}, "o/r", "o", types) for i, x in enumerate(extra)]
+        self.d.scan_repo = lambda gh, full: out
+        self.gh.routes["/repos/o/r/actions/runners"] = {"runners": list(runners)}
+        self.d.handle_repo(self.gh, "o/r")
+        return out
+
+    def starts(self):
+        return [(hid, c["image"]) for hid in ("big", "pi") for c in self.agents.hosts[hid].commands if c["op"] == "start"]
+
+    def test_repo_without_images_works_as_before(self):
+        j, = self.jobs("")
+        self.assertEqual(self.starts(), [("pi", "")] if self.starts()[0][0] == "pi" else [("big", "")])
+        self.assertEqual(self.gh.post.call_args.args[1]["labels"], D.RUNNER_LABELS)      # exactly the usual labels
+        self.assertEqual((j["phase"], j["local"], j["type"]), ("runner starting", True, ""))
+        dk = agent_dk()
+        with mock.patch.object(D, "CACHE_PROXY", False):
+            D.start_runner(dk, 0, "o", "o/r", "ldr-r-1", "11", "JIT", {}, D.RunnerStart("ldr-r-1", "o", "o/r", "11", ""))
+        self.assertEqual(dk.containers.create.call_args.args, (D.RUNNER_IMAGE,))
+        self.assertEqual(set(dk.containers.create.call_args.kwargs["volumes"]) - {D.DOCKER_SOCK},
+                         {D.cache_volume("o/r", v, 0) for v in D.CACHE_MOUNTS})
+        dk.images.get.assert_not_called()
+
+    def test_job_type_picks_image_host_and_label(self):
+        self.jobs("android")
+        self.assertEqual(self.starts(), [("big", "android")])
+        self.assertEqual(self.gh.post.call_args.args[1]["labels"], D.RUNNER_LABELS + ["android"])
+
+    def test_job_with_a_label_nobody_has_an_image_for_is_left_alone(self):
+        for labels in ("gpu", "Bad Name"):
+            j, = self.jobs(labels)
+            self.assertEqual((j["local"], j["phase"], self.starts()), (False, "no image for its labels", []))
+        self.assertIsNone(D.job_type(["local-docker", "android", "frontend"], {"android", "frontend"}))
+
+    def test_job_waits_while_the_only_host_with_its_image_is_offline(self):
+        self.agents.hosts["big"].last_seen = time.time() - 500
+        j, = self.jobs("android")
+        self.assertEqual((j["local"], j["phase"], self.starts()), (True, "no online host has the android image", []))
+
+    def test_rules_per_repo(self):
+        for full, jtype, image in [("o/r", "backend", "shop-backend"), ("o/r", "", "shop"), ("o/r", "frontend", "frontend"),
+                                   ("o/x", "special", ""), ("o/x", "", ""), ("o/other", "", ""), ("o/other", "backend", "backend")]:
+            self.assertEqual(D.image_for(full, jtype, self.RULES), image, (full, jtype))
+        self.agents.sync("pi", {"image": True, "images": {"shop-backend": 1, "shop": 1}})
+        self.jobs("backend", "", rules=self.RULES)
+        self.assertEqual(self.starts(), [("pi", "shop-backend"), ("pi", "shop")])
+        self.assertEqual([c.args[1]["labels"][len(D.RUNNER_LABELS):] for c in self.gh.post.call_args_list], [["backend"], []])
+
+    def test_free_runners_are_matched_by_label(self):
+        def free(rid, *extra):
+            return {"id": rid, "name": f"ldr-r-{rid}", "busy": False, "labels": [{"name": n} for n in D.RUNNER_LABELS + list(extra)]}
+        self.agents.sync("pi", {"image": True, "images": {"frontend": 1}, "containers": [view(rid="7"), view("ldr-r-2", rid="8")]})
+        # a free frontend runner doesn't hide the waiting android job
+        a, b = self.jobs("android", "frontend", runners=[free(7, "frontend")])
+        self.assertEqual(self.starts(), [("big", "android")])
+        # an untyped job uses the untyped runner, so the typed one is left for its own job
+        base = [{"id": 1, "labels": ["local-docker"]}, {"id": 2, "labels": ["local-docker", "frontend"]}]
+        self.assertEqual(D.uncovered(base, [free(7, "frontend"), free(8)]), [])
+        self.assertEqual([j["id"] for j in D.uncovered(base, [free(7, "frontend")])], [1])
+
+    def test_invalid_rules_are_refused(self):
+        ok = {"repo": "o/r", "type": "backend", "image": "x"}
+        for bad in ["x", [1], [dict(ok, repo="nope")], [dict(ok, image="a b")], [dict(ok, type="../x")], [ok, dict(ok, repo="O/R")],
+                    [dict(ok, type="local-docker")], [dict(ok, repo=f"o/r{i}") for i in range(D.MAX_IMAGE_RULES + 1)]]:
+            self.assertEqual(D.update_settings("alice", {"image_rules": bad})[0], 400, bad)
+        self.assertEqual(D.update_settings("alice", {"image_rules": [ok]})[0], 200)
+        self.assertEqual(D.setting("image_rules"), [ok])
+        self.assertEqual(D.update_settings("alice", {"image_rules": None})[0], 200)
+        self.assertEqual(D.setting("image_rules"), [])
+
+    def test_agent_uses_only_its_own_images(self):
+        s, dk = D.AgentState(), agent_dk()
+        dk.images.get.return_value = mock.Mock(labels={D.SKIP_CACHES_LABEL: "android-sdk"}, attrs={"Created": "2026-12-25T10:00:00.1Z"})
+        with mock.patch.object(D, "RUNNER_IMAGES", ["backend"]):
+            for image in ("ubuntu:latest", "frontend", 5, None):
+                D.run_agent_command(dk, 0, dict(SlowStarts.CMD, image=image), s)
+                self.assertIn("no image", s.results.pop()["error"])
+            D.run_agent_command(dk, 0, dict(SlowStarts.CMD, image="backend"), s)
+            finish_starts(s)
+            self.assertEqual(D.images_here(dk), {"backend": 1798192800.0})
+        self.assertEqual(dk.containers.create.call_args.args, ("gh-runner-backend:latest",))
+        vols = dk.containers.create.call_args.kwargs["volumes"]
+        self.assertIn(D.cache_volume("o/r", "gradle", 0), vols)
+        self.assertFalse([v for v in vols if "android-sdk" in v])
+
+    def test_sdk_cache_is_not_shared_between_images(self):
+        dk = agent_dk()
+        dk.images.get.return_value = mock.Mock(labels={})
+        D.start_runner(dk, 0, "o", "o/r", "ldr-r-1", "11", "JIT", {}, D.RunnerStart("ldr-r-1", "o", "o/r", "11", "android"))
+        vols = dk.containers.create.call_args.kwargs["volumes"]
+        self.assertIn(D.cache_volume("o/r", "android-sdk-android", 0), vols)
+        self.assertNotIn(D.cache_volume("o/r", "android-sdk", 0), vols)
+
+    def test_bad_runner_images_setting(self):
+        with mock.patch.object(D, "RUNNER_IMAGES", ["ok", "no/pe", "x64"]):
+            self.assertEqual(len(D.image_problems()), 2)
 
 
 class HandleRepoAcrossHosts(TempAgents):
@@ -212,34 +470,35 @@ class HandleRepoAcrossHosts(TempAgents):
         d.spawn = mock.Mock(return_value=True)
         return d, gh, queued
 
-    def test_jobs_beyond_this_machine_go_to_the_other_host(self):
-        self.configure(dell=2)
+    def test_jobs_are_spread_over_the_hosts(self):
+        self.configure(**{"dell": 2, D.HOST_NAME: 1})
         self.agents.sync("dell", {"image": True})
-        d, gh, queued = self.setup_repo(n_queued=3)
-        d.spawn.side_effect = lambda gh, full, host: (
-            host != D.HOST_NAME and self.agents.queue_start(host, self.start_cmd(f"ldr-r-{host}-{time.time()}")),
-            True)[1]
-        local = d.handle_repo(gh, "o/r", active=D.MAX_RUNNERS - 1)
-        self.assertEqual(local, 1)                                       # only this machine's count
+        self.agents.sync(D.HOST_NAME, {"image": True})
+        d, gh, queued = self.setup_repo(n_queued=4)
+        d.spawn.side_effect = lambda gh, full, host, jtype, image: (
+            self.agents.queue_start(host, self.start_cmd(f"ldr-r-{host}-{time.time()}-{d.spawn.call_count}")), True)[1]
+        self.assertEqual(d.handle_repo(gh, "o/r"), 3)
         # no cache anywhere: the host with the most free slots first
         self.assertEqual([c.args[2] for c in d.spawn.call_args_list], ["dell", D.HOST_NAME, "dell"])
-        self.assertTrue(all(j["phase"] == "runner starting" for j in queued))
+        self.assertEqual([j["phase"] for j in queued], ["runner starting"] * 3 + ["waiting for free slot"])
 
     def test_registration_of_runner_on_online_host_is_kept(self):
         self.configure(dell=2)
         self.agents.sync("dell", {"containers": [view(rid="555")]})
         d, gh, _ = self.setup_repo(1, runners=[{"id": 555, "name": "ldr-r-x", "busy": False},
                                                {"id": 556, "name": "ldr-r-y", "busy": False}])
-        d.handle_repo(gh, "o/r", active=0)
+        d.handle_repo(gh, "o/r")
         self.assertEqual(gh.deleted, [("o/r", 556)])
 
     def test_runner_on_vanished_host_is_replaced(self):
-        self.configure(dell=2)
+        self.configure(dell=2, nuc=2)
         self.agents.sync("dell", {"containers": [view(rid="555")]}, now=time.time() - D.AGENT_OFFLINE_SECONDS - 5)
+        self.agents.sync("nuc", {"image": True})
         d, gh, queued = self.setup_repo(1, runners=[{"id": 555, "name": "ldr-r-x", "busy": False}])
-        self.assertEqual(d.handle_repo(gh, "o/r", active=0), 1)
+        d.spawn.side_effect = lambda gh, full, host, jtype, image: (self.agents.queue_start(host, self.start_cmd()), True)[1]
+        self.assertEqual(d.handle_repo(gh, "o/r"), 1)
         self.assertEqual(gh.deleted, [("o/r", 555)])                      # its idle registration goes
-        self.assertEqual(d.spawn.call_args.args[2], D.HOST_NAME)          # and the job starts here
+        self.assertEqual(d.spawn.call_args.args[2], "nuc")                # and the job starts elsewhere
 
 
 class SpawnOnAnotherHost(TempAgents):
@@ -252,7 +511,6 @@ class SpawnOnAnotherHost(TempAgents):
         gh.post = mock.Mock(return_value={"runner": {"id": 42}, "encoded_jit_config": "JIT"})
         with mock.patch.object(D, "RUNNER_MEMORY", "4g"):
             self.assertTrue(d.spawn(gh, "o/r", "dell"))
-        d.dk.containers.run.assert_not_called()
         cmd = self.agents.sync("dell", {})["commands"][0]
         self.assertEqual((cmd["op"], cmd["repo"], cmd["runner_id"], cmd["jit"], cmd["limits"]),
                          ("start", "o/r", "42", "JIT", {"mem_limit": "4g"}))
@@ -298,10 +556,7 @@ class WatchdogAcrossHosts(TempAgents):
         gh = FakeGH(repo=repo_answer)
         stop = mock.Mock()
         stop.wait.side_effect = [False, True]
-        dk = mock.Mock()
-        dk.containers.list.return_value = []
-        with mock.patch.object(D.docker, "from_env", return_value=dk), \
-             mock.patch.object(D, "GitHub", return_value=gh):
+        with mock.patch.object(D, "GitHub", return_value=gh):
             D.watchdog({"o": "token"}, stop, self.agents)
         return gh
 
@@ -325,15 +580,93 @@ class UpdateHost(TempAgents):
         self.assertEqual(D.update_host("alice", {"host": "dell", "drain": True})[0], 200)
         self.assertEqual(D.load_agents_config()["dell"]["max_runners"], 4)
         self.assertTrue(D.load_agents_config()["dell"]["drain"])
-        for bad in [{"host": "dell"}, {"host": "dell", "max_runners": -1}, {"host": "dell", "drain": "yes"},
+        self.assertEqual(D.update_host("alice", {"host": "dell", "runner_memory": "6G", "runner_cpus": ""})[0], 200)
+        self.assertEqual((D.load_agents_config()["dell"]["runner_memory"], D.load_agents_config()["dell"]["runner_cpus"]),
+                         ("6g", ""))
+        self.assertEqual(D.update_host("alice", {"host": "dell", "runner_memory": None})[0], 200)
+        self.assertIsNone(D.load_agents_config()["dell"]["runner_memory"])
+        for bad in [{"host": "dell"}, {"host": "dell", "max_runners": -1}, {"host": "dell", "max_runners": None},
+                    {"host": "dell", "runner_cpus": "two"}, {"host": "dell", "drain": "yes"},
                     {"host": "dell", "key_sha256": "0" * 64}]:
             self.assertEqual(D.update_host("alice", bad)[0], 400, bad)
         self.assertEqual(D.update_host("alice", {"host": "nope", "drain": True})[0], 404)
 
-    def test_this_machine_uses_the_max_runners_setting(self):
-        self.assertEqual(D.update_host("alice", {"host": D.HOST_NAME, "max_runners": 1})[0], 200)
-        self.assertEqual(D.max_runners(), 1)
-        self.assertEqual(D.update_host("alice", {"host": D.HOST_NAME, "drain": True})[0], 400)
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
+class ManageHosts(TempAgents):
+    def do(self, action, host, **kw):
+        return D.update_host("alice", dict({"host": host, "action": action}, **kw), self.agents)
+
+    def test_add_new_key_remove(self):
+        code, out = self.do("add", "opi2", max_runners=3)
+        self.assertEqual(code, 200, out)
+        setup = out["setup"]
+        self.assertTrue(self.agents.authenticate("opi2", setup["key"]))
+        self.assertIn("HOST_NAME=opi2\n", setup["env"])
+        self.assertIn("COMPOSE_PROFILES=agent\n", setup["env"])
+        self.assertEqual(D.cert_fingerprint(setup["certificate"]), setup["sha256"])
+        self.assertNotIn(setup["key"], self.path.read_text())             # only its hash is stored
+        self.assertNotIn(setup["key"], " ".join(ev["message"] for ev in D.EVENTS))
+        self.assertEqual(self.do("add", "opi2")[0], 400)                   # exists already
+        code, again = self.do("new-key", "opi2")
+        self.assertFalse(self.agents.authenticate("opi2", setup["key"]))
+        self.assertTrue(self.agents.authenticate("opi2", again["setup"]["key"]))
+        self.assertEqual(D.load_agents_config()["opi2"]["max_runners"], 3)
+        self.agents.queue_start("opi2", self.start_cmd())
+        self.assertEqual(self.do("remove", "opi2")[0], 200)
+        self.assertEqual((D.load_agents_config(), self.agents.hosts), ({}, {}))
+        self.assertEqual(list(self.agents.to_delete), [("o", "o/r", "11")])
+
+    def test_refusals(self):
+        self.assertEqual(self.do("add", "Bad Name")[0], 400)
+        self.assertEqual(self.do("add", "opi2", max_runners=99)[0], 400)
+        self.assertEqual(self.do("format", "opi2")[0], 400)
+        self.assertEqual(self.do("remove", "opi2")[0], 404)
+        D.ensure_agent_tls()
+        with mock.patch.object(D, "LOCAL_AGENT_DIR", Path(self.tmp.name) / "local"):
+            D.ensure_local_agent()
+        for action in ("remove", "new-key", "add"):
+            self.assertEqual(self.do(action, D.HOST_NAME)[0], 400)         # the dispatcher manages it itself
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
+class LocalAgent(TempAgents):
+    """The dispatcher sets up the agent on its own machine."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = Path(self.tmp.name) / "local"
+        p = mock.patch.object(D, "LOCAL_AGENT_DIR", self.dir)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def key(self):
+        return (self.dir / "agent.key").read_text().strip()
+
+    def test_first_start_adds_it_and_later_starts_keep_it(self):
+        D.ensure_local_agent()
+        key = self.key()
+        self.assertTrue(self.agents.authenticate(D.HOST_NAME, key))
+        self.assertEqual(D.load_agents_config()[D.HOST_NAME]["max_runners"], D.MAX_RUNNERS)
+        self.assertEqual((self.dir / "dispatcher.crt").read_text(), (Path(self.tmp.name) / "agent-tls.crt").read_text())
+        D.update_host("alice", {"host": D.HOST_NAME, "max_runners": 1})
+        D.ensure_local_agent()
+        self.assertEqual((self.key(), D.load_agents_config()[D.HOST_NAME]["max_runners"]), (key, 1))
+
+    def test_limit_set_in_the_dashboard_before_is_kept(self):
+        self.configure(dell=2)
+        D.save_settings({"max_runners": 7})
+        D.ensure_local_agent()
+        cfg = D.load_agents_config()
+        self.assertEqual((cfg[D.HOST_NAME]["max_runners"], cfg["dell"]["max_runners"]), (7, 2))
+
+    def test_lost_key_is_replaced_and_the_limit_kept(self):
+        D.ensure_local_agent()
+        D.update_host("alice", {"host": D.HOST_NAME, "max_runners": 1})
+        (self.dir / "agent.key").unlink()
+        D.ensure_local_agent()
+        self.assertTrue(self.agents.authenticate(D.HOST_NAME, self.key()))
+        self.assertEqual(D.load_agents_config()[D.HOST_NAME]["max_runners"], 1)
 
 
 # --------------------------------------------------------------------------- the agent
@@ -374,6 +707,14 @@ class AgentVerdict(unittest.TestCase):
         self.assertIn("no contact", D.agent_verdict(view(created=0), s, now))
 
 
+def finish_starts(s):
+    for _ in range(500):
+        if not s.starts:
+            return
+        time.sleep(0.01)
+    raise AssertionError("start still under way")
+
+
 class AgentCommands(unittest.TestCase):
     def test_start_runs_the_container_here(self):
         dk, s = agent_dk(), D.AgentState()
@@ -382,8 +723,9 @@ class AgentCommands(unittest.TestCase):
                                         "runner_id": "11", "jit": "JIT",
                                         "limits": {"mem_limit": "4g", "nano_cpus": 2_000_000_000,
                                                    "privileged": True}}, s)
-        start.assert_called_once_with(dk, 0, "o", "o/r", "ldr-r-1", "11", "JIT",
-                                      {"mem_limit": "4g", "nano_cpus": 2_000_000_000})
+            finish_starts(s)
+        self.assertEqual(start.call_args.args[:8], (dk, 0, "o", "o/r", "ldr-r-1", "11", "JIT",
+                                                    {"mem_limit": "4g", "nano_cpus": 2_000_000_000}))
         self.assertEqual(s.results, [{"name": "ldr-r-1", "ok": True}])
         self.assertIn("o/r", s.confirmed_at)
 
@@ -406,7 +748,8 @@ class AgentCommands(unittest.TestCase):
         with mock.patch.object(D, "start_runner", side_effect=RuntimeError("no space")):
             D.run_agent_command(agent_dk(), 0, {"op": "start", "name": "ldr-r-1", "owner": "o", "repo": "o/r",
                                                 "runner_id": "11", "jit": "JIT"}, s)
-        self.assertEqual(s.results, [{"name": "ldr-r-1", "ok": False, "error": "no space"}])
+            finish_starts(s)
+        self.assertEqual(s.results, [{"name": "ldr-r-1", "ok": False, "error": "waiting for Docker: no space"}])
 
     def test_kill(self):
         c, s = container(), D.AgentState()
@@ -414,6 +757,136 @@ class AgentCommands(unittest.TestCase):
             D.run_agent_command(agent_dk([c]), 0, {"op": "kill", "name": "ldr-r-1"}, s)
         kill.assert_called_once_with(c)
         self.assertEqual(s.removed, [{"name": "ldr-r-1"}])
+
+
+class SlowStarts(unittest.TestCase):
+    """Starts that take long, fail half-way or aren't wanted any more."""
+    CMD = {"op": "start", "name": "ldr-r-1", "owner": "o", "repo": "o/r", "runner_id": "11", "jit": "JIT"}
+
+    def setUp(self):
+        self.s, self.dk = D.AgentState(), agent_dk()
+        self.c = container()
+        self.created, self.go = threading.Event(), threading.Event()
+        self.addCleanup(self.go.set)
+
+        def create(*a, **kw):
+            self.created.set()
+            self.go.wait(5)
+            return self.c
+        self.dk.containers.create.side_effect = create
+
+    def found(self, dk=None):
+        """From now on Docker finds the container by name (there is no caching proxy)."""
+        (dk or self.dk).containers.get.side_effect = lambda n: self.c if n == "ldr-r-1" else mock.Mock(status="exited")
+
+    def step(self, resp=None):
+        sent = []
+        with mock.patch.object(D, "AGENT_HEARTBEAT_FILE", Path(tempfile.gettempdir()) / "ldr-test-heartbeat"):
+            D.agent_step(self.dk, 0, lambda r: sent.append(r) or resp or {}, self.s)
+        return sent[0]
+
+    def test_agent_keeps_reporting_during_a_start(self):
+        D.run_agent_command(self.dk, 0, self.CMD, self.s)
+        self.assertTrue(self.created.wait(5))
+        r = self.step()
+        self.assertEqual([(x["name"], x["stage"], x["cancelled"]) for x in r["starting"]],
+                         [("ldr-r-1", "creating container and filling new caches", False)])
+        self.assertEqual(r["results"], [])
+        self.go.set()
+        finish_starts(self.s)
+        self.c.start.assert_called_once_with()
+        r = self.step()
+        self.assertEqual((r["starting"], r["results"]), ([], [{"name": "ldr-r-1", "ok": True}]))
+        self.assertEqual(self.step()["results"], [])                    # reported once
+
+    def test_cancelled_start_leaves_nothing_behind(self):
+        D.run_agent_command(self.dk, 0, self.CMD, self.s)
+        self.assertTrue(self.created.wait(5))
+        self.found()
+        D.run_agent_command(self.dk, 0, {"op": "kill", "name": "ldr-r-1"}, self.s)
+        self.assertTrue(self.step()["starting"][0]["cancelled"])
+        self.go.set()
+        finish_starts(self.s)
+        self.c.start.assert_not_called()
+        self.c.remove.assert_called_with(force=True)
+        self.dk.volumes.get.assert_not_called()         # creating it was finished, so the caches are complete
+        self.assertFalse(self.s.results[0]["ok"])
+
+    def test_failed_create_removes_container_and_half_filled_caches(self):
+        full = D.cache_volume("o/r", "gradle", 0)
+        old = mock.Mock()
+        old.name = full
+        self.dk.volumes.list.return_value = [old]
+        self.dk.containers.create.side_effect = TimeoutError("Read timed out.")
+        self.found()
+        D.run_agent_command(self.dk, 0, self.CMD, self.s)
+        finish_starts(self.s)
+        self.c.remove.assert_called_with(force=True)
+        gone = {c.args[0] for c in self.dk.volumes.get.call_args_list}
+        self.assertEqual(gone, {D.cache_volume("o/r", v, 0) for v in D.CACHE_MOUNTS} - {full})
+        self.assertIn("Read timed out", self.s.results[0]["error"])
+
+    def test_container_that_docker_makes_after_the_failure_is_removed(self):
+        self.dk.containers.create.side_effect = TimeoutError("Read timed out.")
+        D.run_agent_command(self.dk, 0, self.CMD, self.s)
+        finish_starts(self.s)
+        late = container(status="running")
+        self.dk.containers.list.side_effect = lambda all=True, filters=None: [late]
+        with mock.patch.object(D, "kill_container") as kill:
+            self.assertEqual(self.step()["containers"], [])
+        kill.assert_called_once_with(late)
+
+    def test_slow_container_is_not_mistaken_for_a_leftover(self):
+        D.run_agent_command(self.dk, 0, self.CMD, self.s)
+        self.assertTrue(self.created.wait(5))
+        slow = container(status="created", created=time.time() - 300)
+        self.dk.containers.list.side_effect = lambda all=True, filters=None: [slow] if all else []
+        with mock.patch.object(D, "kill_container") as kill:
+            self.step()
+        kill.assert_not_called()
+
+    def test_starts_of_one_repo_get_different_cache_slots(self):
+        for n in (1, 2):
+            D.run_agent_command(self.dk, 0, dict(self.CMD, name=f"ldr-r-{n}"), self.s)
+        for _ in range(500):
+            if self.dk.containers.create.call_count == 2:
+                break
+            time.sleep(0.01)
+        slots = {c.kwargs["labels"][D.L_CACHE_SLOT] for c in self.dk.containers.create.call_args_list}
+        self.assertEqual(slots, {"0", "1"})
+
+    def test_repo_that_is_not_private_any_more_cancels_its_start(self):
+        D.run_agent_command(self.dk, 0, self.CMD, self.s)
+        self.assertTrue(self.created.wait(5))
+        self.step({"revoked": ["o/r"]})
+        self.assertIn("not private", self.s.starts["ldr-r-1"].cancelled)
+
+    def test_busy_docker_does_not_stop_reports(self):
+        live = container("ldr-r-live")
+        self.dk.containers.list.side_effect = lambda all=True, filters=None: [live]
+        self.assertTrue(self.step()["docker"])
+        self.dk.containers.list.side_effect = TimeoutError("busy")
+        self.s.results = [{"name": "ldr-r-2", "ok": True}]
+        r = self.step()
+        self.assertEqual((r["docker"], [c["name"] for c in r["containers"]], r["results"]), (False, ["ldr-r-live"], []))
+        self.assertEqual(len(self.s.results), 1)        # kept until its container can be reported
+
+
+class RunnerProgress(unittest.TestCase):
+    def test_job_and_step_from_the_runners_output(self):
+        c, seen = container(), {}
+        c.logs.return_value = b"caching proxy: http://172.17.0.2:3128\n"
+        self.assertEqual(D.runner_progress(c, seen)["stage"], "setting up")
+        c.logs.assert_called_with()
+        c.logs.return_value = b"\xe2\x88\x9a Connected to GitHub\n\n2026-12-25 00:37:29Z: Listening for Jobs\n"
+        self.assertEqual(D.runner_progress(c, seen)["stage"], "waiting for a job")
+        self.assertIn("since", c.logs.call_args.kwargs)         # only what is new
+        c.logs.return_value = (b"2026-12-25 00:37:33Z: Running job: build (x64)\n"
+                               b"[WORKER 2026-12-25 00:37:40Z INFO StepsRunner] Processing step: DisplayName='Run it's'\n")
+        p = D.runner_progress(c, seen)
+        self.assertEqual((p["stage"], p["job"], p["step"]), ("running job", "build (x64)", "Run it's"))
+        c.logs.side_effect = TimeoutError("busy")               # keeps what is known
+        self.assertEqual(D.runner_progress(c, seen)["step"], "Run it's")
 
 
 class AgentStep(unittest.TestCase):
@@ -480,18 +953,18 @@ class CacheRelay(TempAgents):
         cmd = cmds[0]
         self.assertEqual((cmd["op"], cmd["method"], cmd["path"], cmd["body"]), ("cache", "GET", "/v1/entries?q=a", None))
         self.assertEqual(self.agents.sync("dell", {"containers": []})["commands"], [])   # sent once
-        self.agents.sync("dell", {"containers": [], "cache_results": [{"id": "other", "status": 200, "body": {}}]})
+        self.agents.sync("dell", {"containers": [], "answers": [{"id": "other", "status": 200, "body": {}}]})
         self.assertTrue(t.is_alive())                          # an unknown id doesn't answer it
-        self.agents.sync("dell", {"containers": [], "cache_results": [
+        self.agents.sync("dell", {"containers": [], "answers": [
             {"id": cmd["id"], "status": 200, "body": {"files": 3}}]})
         t.join(5)
         self.assertEqual(out, [(200, {"files": 3})])
-        self.assertEqual(self.agents.hosts["dell"].cache_waiting, {})
+        self.assertEqual(self.agents.hosts["dell"].waiting, {})
 
     def test_unreadable_answer_is_a_502(self):
         t, out = self.ask("GET", "/v1/status")
         cid = self.agents.sync("dell", {"containers": []})["commands"][0]["id"]
-        self.agents.sync("dell", {"containers": [], "cache_results": [{"id": cid, "status": "ok", "body": []}]})
+        self.agents.sync("dell", {"containers": [], "answers": [{"id": cid, "status": "ok", "body": []}]})
         t.join(5)
         self.assertEqual(out[0][0], 502)
 
@@ -499,24 +972,24 @@ class CacheRelay(TempAgents):
         code, out = self.agents.cache_request("dell", "GET", "/v1/status", timeout=0.05)
         self.assertEqual(code, 504)
         h = self.agents.hosts["dell"]
-        self.assertEqual((h.commands, h.cache_waiting), ([], {}))   # not sent later either
+        self.assertEqual((h.commands, h.waiting), ([], {}))   # not sent later either
 
     def test_too_many_waiting_calls_are_refused(self):
-        with mock.patch.object(D, "CACHE_RELAY_MAX_WAITING", 1):
+        with mock.patch.object(D, "RELAY_MAX_WAITING", 1):
             t, out = self.ask("GET", "/v1/status")
             code, msg = self.agents.cache_request("dell", "GET", "/v1/status")
             self.assertEqual(code, 429)
             cid = self.agents.sync("dell", {"containers": []})["commands"][0]["id"]
-            self.agents.sync("dell", {"containers": [], "cache_results": [{"id": cid, "status": 200, "body": {}}]})
+            self.agents.sync("dell", {"containers": [], "answers": [{"id": cid, "status": 200, "body": {}}]})
             t.join(5)
         self.assertEqual(out, [(200, {})])
 
     def test_cleanup_waits_longer(self):
         with mock.patch.object(threading.Event, "wait", return_value=False) as wait:
             self.agents.cache_request("dell", "POST", "/v1/cleanup", {"older_than_days": 3})
-            self.assertEqual(wait.call_args[0][0], D.CACHE_RELAY_CLEANUP_SECONDS)
+            self.assertEqual(wait.call_args[0][0], D.RELAY_CLEANUP_SECONDS)
             self.agents.cache_request("dell", "GET", "/v1/status")
-            self.assertEqual(wait.call_args[0][0], D.CACHE_RELAY_SECONDS)
+            self.assertEqual(wait.call_args[0][0], D.RELAY_SECONDS)
 
     def test_change_cache_on_another_host_is_logged_with_its_name(self):
         with mock.patch.object(self.agents, "cache_request", return_value=(200, {"files": 2, "bytes": 0})) as req, \
@@ -525,12 +998,14 @@ class CacheRelay(TempAgents):
         req.assert_called_once_with("dell", "POST", "/v1/cleanup", {"older_than_days": 3})
         self.assertIn("on dell", event.call_args[0][2])
 
-    def test_this_machine_uses_its_own_socket(self):
-        with mock.patch.object(D, "cache_api", return_value=(200, {})) as api:
-            for host in ("", D.HOST_NAME):
-                self.assertEqual(D.host_cache_api(self.agents, host, "GET", "/v1/status"), (200, {}))
-        self.assertEqual(api.call_count, 2)
+    def test_bad_or_missing_host(self):
         self.assertEqual(D.host_cache_api(self.agents, "Not A Host!", "GET", "/v1/status")[0], 400)
+        self.assertEqual(D.host_cache_api(D.Agents(Path(self.tmp.name) / "none"), "", "GET", "/v1/status")[0], 503)
+
+    def test_default_host_is_this_machine_or_the_first(self):
+        self.assertEqual(self.agents.default_host(), "dell")
+        self.configure(**{"dell": 2, D.HOST_NAME: 1})
+        self.assertEqual(self.agents.default_host(), D.HOST_NAME)
 
 
 class AgentCacheCalls(unittest.TestCase):
@@ -567,21 +1042,147 @@ class AgentCacheCalls(unittest.TestCase):
         s.cache_call = mock.Mock(return_value=(200, {"files": 1}))
         D.run_agent_command(None, 0, {"op": "cache", "id": "c1", "method": "GET", "path": "/v1/status"}, s)
         self.assertTrue(s.wake.wait(5))
-        self.assertEqual(s.take_cache_results(), [{"id": "c1", "status": 200, "body": {"files": 1}}])
-        self.assertEqual(s.take_cache_results(), [])
+        self.assertEqual(s.take_answers(), [{"id": "c1", "status": 200, "body": {"files": 1}}])
+        self.assertEqual(s.take_answers(), [])
 
     def test_answers_go_with_the_next_sync_and_are_kept_if_it_fails(self):
         s = D.AgentState()
-        s.cache_results = [{"id": "c1", "status": 200, "body": {}}]
+        s.answers = [{"id": "c1", "status": 200, "body": {}}]
         with mock.patch.object(D, "kill_container"):
             D.agent_step(agent_dk([]), 0, mock.Mock(side_effect=OSError("down")), s)
-            self.assertEqual(s.cache_results, [{"id": "c1", "status": 200, "body": {}}])
+            self.assertEqual(s.answers, [{"id": "c1", "status": 200, "body": {}}])
             sent = []
             ok = {"commands": [], "confirmed": {}, "revoked": []}
             with mock.patch.object(D, "AGENT_HEARTBEAT_FILE", Path(tempfile.gettempdir()) / "ldr-test-heartbeat"):
                 D.agent_step(agent_dk([]), 0, lambda r: sent.append(r) or ok, s)
-        self.assertEqual(sent[0]["cache_results"], [{"id": "c1", "status": 200, "body": {}}])
-        self.assertEqual(s.cache_results, [])
+        self.assertEqual(sent[0]["answers"], [{"id": "c1", "status": 200, "body": {}}])
+        self.assertEqual(s.answers, [])
+
+
+# --------------------------------------------------------------------------- health and actions
+class HostStats(TempAgents):
+    @unittest.skipUnless(Path("/proc/meminfo").exists(), "needs Linux")
+    def test_measured_on_this_machine(self):
+        s = D.AgentState()
+        first = D.host_stats(s, "29.0")
+        self.assertNotIn("cpu_percent", first)                            # needs two readings
+        time.sleep(0.2)
+        st = D._clean_stats(D.host_stats(s, "29.0"))
+        self.assertTrue(0 < st["mem_used"] < st["mem_total"])
+        self.assertTrue(0 < st["disk_used"] <= st["disk_total"])
+        self.assertTrue(0 <= st["cpu_percent"] <= 100)
+        self.assertEqual((st["docker"], st["version"]), ("29.0", D.SOFTWARE_VERSION))
+
+    def test_reported_values_are_checked(self):
+        st = D._clean_stats({"mem_total": 16e9, "mem_used": -1, "temp_c": "hot", "cpu_percent": True,
+                             "disk_total": float("inf"), "arch": "a" * 500, "evil": 1})
+        self.assertEqual((st["mem_total"], st["mem_used"], st["temp_c"], st["cpu_percent"], st["disk_total"]),
+                         (16e9, None, None, None, None))
+        self.assertEqual(len(st["arch"]), 80)
+        self.assertNotIn("evil", st)
+        self.assertEqual(D._clean_stats("junk")["arch"], "")
+
+    def test_view_shows_health_and_versions(self):
+        self.configure(dell=2)
+        self.agents.sync("dell", {"stats": {"temp_c": 61.25, "version": D.SOFTWARE_VERSION}})
+        v = self.agents.views()[0]
+        self.assertEqual((v["stats"]["temp_c"], v["outdated"]), (61.2, False))
+        self.agents.sync("dell", {"stats": {"version": "older"}})
+        self.assertTrue(self.agents.views()[0]["outdated"])
+
+
+class AgentActions(unittest.TestCase):
+    def setUp(self):
+        self.s = D.AgentState()
+        self.s.dk = agent_dk()
+        self.s.dk.images.get.return_value = mock.Mock(labels={D.KEEP_LABEL: "true"})
+        self.s.dk.images.prune.return_value = {"ImagesDeleted": [{"Untagged": "a:1"}, {"Deleted": "sha"}],
+                                               "SpaceReclaimed": 2_000_000_000}
+        self.s.dk.api.prune_builds.return_value = {"SpaceReclaimed": 500_000_000}
+
+    def act(self, action, **args):
+        out = D.agent_action({"id": "x", "op": "action", "action": action, "args": args}, self.s)
+        return out["status"], out["body"]
+
+    def test_only_listed_actions(self):
+        for action in ("exec", "sh", None, ["logs"]):
+            self.assertEqual(self.act(action)[0], 403)
+
+    def test_logs_of_own_services_and_runners_only(self):
+        c = mock.Mock()
+        c.logs.return_value = b"one\ntwo \xff\n"
+        self.s.dk.containers.get.side_effect = None
+        self.s.dk.containers.get.return_value = c
+        code, out = self.act("logs", of="proxy", lines=50)
+        self.assertEqual((code, out["text"]), (200, "one\ntwo \ufffd\n"))
+        self.s.dk.containers.get.assert_called_with(D.CACHE_PROXY_CONTAINER)
+        c.logs.assert_called_with(tail=50)
+        self.s.dk.containers.get.reset_mock()
+        self.assertEqual(self.act("logs", of="someones-database")[0], 404)
+        self.s.dk.containers.get.assert_not_called()
+        for lines in (0, 10 ** 6, "5", True):
+            self.assertEqual(self.act("logs", lines=lines)[0], 400)
+        r = container()
+        r.logs.return_value = b"x" * (D.LOG_BYTES_MAX + 10)
+        self.s.dk = agent_dk([r])
+        self.assertEqual(len(self.act("logs", of="ldr-r-1")[1]["text"]), D.LOG_BYTES_MAX)
+
+    def test_cleanup_keeps_our_images(self):
+        code, out = self.act("cleanup", older_than_hours=168)
+        self.assertEqual((code, out["bytes"]), (200, 2_500_000_000))
+        self.assertEqual(self.s.dk.images.prune.call_args.kwargs["filters"],
+                         {"until": "168h", "dangling": False, "label!": D.KEEP_LABEL})
+
+    def test_cleanup_refused_while_a_job_runs_or_with_an_old_image(self):
+        for hours in (0, -1, "168", None, True, 99999):
+            self.assertEqual(self.act("cleanup", older_than_hours=hours)[0], 400)
+        self.s.dk.images.get.return_value = mock.Mock(labels=None)
+        self.assertEqual(self.act("cleanup", older_than_hours=1)[0], 409)
+        self.s.dk = agent_dk([container()])
+        self.assertEqual(self.act("cleanup", older_than_hours=1)[0], 409)
+        self.s.dk.images.prune.assert_not_called()
+
+    def test_docker_errors_are_reported(self):
+        self.s.dk.images.prune.side_effect = RuntimeError("daemon busy")
+        code, out = self.act("cleanup", older_than_hours=1)
+        self.assertEqual(code, 500)
+        self.assertIn("daemon busy", out["message"])
+
+    def test_restart_waits_until_its_answer_can_be_sent(self):
+        D.run_agent_command(None, 0, {"op": "action", "id": "r1", "action": "restart", "args": {}}, self.s)
+        self.assertTrue(self.s.wake.wait(5))
+        self.assertTrue(self.s.restart)
+        self.assertEqual([a["id"] for a in self.s.take_answers()], ["r1"])
+
+    def test_automatic_cleanup_answers_nobody(self):
+        self.s.queue_call({"op": "action", "action": "cleanup", "args": {"older_than_hours": 5}})
+        for _ in range(200):
+            if self.s.dk.api.prune_builds.called:
+                break
+            time.sleep(0.01)
+        time.sleep(0.05)
+        self.assertEqual(self.s.take_answers(), [])
+
+
+class HostActions(TempAgents):
+    def test_dashboard_action_reaches_the_agent_and_back(self):
+        self.configure(dell=2)
+        self.agents.sync("dell", {})
+        out = []
+        t = threading.Thread(target=lambda: out.append(D.run_host_action(
+            "alice", {"host": "dell", "action": "cleanup", "older_than_hours": 24}, self.agents)))
+        t.start()
+        for _ in range(200):
+            cmds = self.agents.sync("dell", {})["commands"]
+            if cmds:
+                break
+            time.sleep(0.01)
+        self.assertEqual((cmds[0]["op"], cmds[0]["action"], cmds[0]["args"]), ("action", "cleanup", {"older_than_hours": 24}))
+        self.agents.sync("dell", {"answers": [{"id": cmds[0]["id"], "status": 200, "body": {"message": "freed 1 GB"}}]})
+        t.join(5)
+        self.assertEqual(out, [(200, {"message": "freed 1 GB"})])
+        self.assertIn("alice, on dell: freed 1 GB", D.EVENTS[0]["message"])
+        self.assertEqual(D.run_host_action("alice", {"host": "dell", "action": "sh"}, self.agents)[0], 400)
 
 
 # --------------------------------------------------------------------------- HTTPS connection
@@ -613,7 +1214,10 @@ class Connection(TempAgents):
         for version in (None, D.AGENT_PROTOCOL + 1):
             with self.assertRaisesRegex(RuntimeError, "409: .*update both"):
                 D.agent_sync(self.url, "dell", KEY, self.pin, {"version": version})
-        self.assertFalse(self.agents.views()[0]["online"])
+        v = self.agents.views()[0]
+        self.assertEqual((v["online"], v["outdated"]), (False, True))        # the dashboard says why
+        self.agents.sync("dell", {})
+        self.assertFalse(self.agents.views()[0]["outdated"])
 
     def test_wrong_key_or_host_refused(self):
         for host, key in [("dell", "wrong"), ("other", KEY), ("Bad Id", KEY)]:
