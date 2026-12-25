@@ -158,10 +158,11 @@ Every page except `/healthz` (used by Docker's health check) needs a username
 and password, plus a 6-digit authenticator code for users who turned on
 two-factor sign-in (TOTP).
 
-**Default owner.** There is always an **owner** called `admin`. If it is missing at
-startup, the dispatcher creates it with the password `admin`, and if it was made a
-normal user, it becomes an owner again; an existing one keeps its password. It can't be
-removed or made a normal user, in the dashboard or with the commands, so the dashboard
+**Default owner.** There is always an **owner** called `admin`. On the first start the
+dispatcher creates it with the password `admin`. If it goes missing later, it is created
+again with a random password, saved in `secrets/dashboard/admin-password.txt` (readable by
+its owner only), never the known default. An existing account is left as it is. It can't
+be removed or made a normal user, in the dashboard or with the commands, so the dashboard
 can always be managed. A forgotten password is reset with `add-user admin`. You can change
 the name and first password with `DASHBOARD_DEFAULT_OWNER` and
 `DASHBOARD_DEFAULT_PASSWORD` in `.env`. Sign in at http://localhost:8080 right
@@ -256,7 +257,11 @@ doesn't publish the port for other computers at all, whatever the switch says. T
 uses the address a request comes from: Docker forwards connections from other computers
 with their own address, and connections on the machine from its gateway. Containers on the
 machine count as the machine; jobs can already use the Docker socket, so that gives them
-nothing more.
+nothing more. Where Docker forwards every connection itself (Docker Desktop, rootless
+Docker), all of them come from the gateway, so the switch can't tell other computers
+apart: there, keep the dashboard to this machine with `DASHBOARD_PUBLISH=127.0.0.1`.
+`deploy.sh` publishes it for other computers only on a first install; an existing one
+keeps localhost only until you set `DASHBOARD_PUBLISH`.
 
 The dashboard answers to `localhost` and IP addresses. For a host name such as
 `http://opi1:8080`, add `opi1:8080` (or `opi1` for any port) to `DASHBOARD_ALLOWED_HOSTS`.

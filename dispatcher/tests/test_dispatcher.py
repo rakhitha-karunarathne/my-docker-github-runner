@@ -6,6 +6,7 @@ or locally with requests + docker installed:
     cd dispatcher && python -m unittest discover -s tests -t . -v
 """
 import base64
+import os
 import http.client
 import io
 import json
@@ -731,21 +732,27 @@ class DefaultOwner(TempUsers):
         self.assertFalse(D.seed_default_owner())   # nothing to do while it exists
         self.assertEqual(list(D.load_users(self.path)), ["admin"])
 
-    def test_added_next_to_existing_users(self):
+    def test_added_next_to_existing_users_with_a_random_password(self):
+        # Not the well-known default: whoever reached the dashboard first could take it.
         self.users(alice="owner", bob="user")
         self.assertTrue(D.seed_default_owner())
         users = D.load_users(self.path)
         self.assertEqual(sorted(users), ["admin", "alice", "bob"])
         self.assertEqual((users["admin"]["role"], users["admin"]["must_change"]), ("owner", True))
+        self.assertFalse(D.verify_password("admin", users["admin"]["hash"]))
+        pw_file = self.path.with_name("admin-password.txt")
+        self.assertTrue(D.verify_password(pw_file.read_text(encoding="utf-8").strip(), users["admin"]["hash"]))
+        if os.name == "posix":
+            self.assertEqual(pw_file.stat().st_mode & 0o777, 0o600)
         self.assertTrue(D.verify_password(PASSWORD, users["alice"]["hash"]))   # others untouched
 
-    def test_existing_one_keeps_its_password_and_becomes_owner_again(self):
+    def test_existing_one_is_left_alone_even_if_not_an_owner(self):
+        # Making whoever uses that name an owner is for an owner to decide.
         self.users(admin="user")
-        self.assertTrue(D.seed_default_owner())
-        u = D.load_users(self.path)["admin"]
-        self.assertEqual((u["role"], u["must_change"]), ("owner", False))
-        self.assertTrue(D.verify_password(PASSWORD, u["hash"]))
         self.assertFalse(D.seed_default_owner())
+        u = D.load_users(self.path)["admin"]
+        self.assertEqual((u["role"], u["must_change"]), ("user", False))
+        self.assertTrue(D.verify_password(PASSWORD, u["hash"]))
 
     def test_cannot_be_removed_or_made_a_user(self):
         self.users(admin="owner", alice="owner")

@@ -118,7 +118,7 @@ code 3 (R-PRIV-5).
    key, and put it and the certificate in the `local-agent` volume.
 4. Start the watchdog thread and the agents' HTTPS server.
 5. Start the dashboard: load or create `jwt.key`, and make sure the default owner
-   exists and is an owner (R-AUTH-5).
+   exists (R-AUTH-5; a random first password in `admin-password.txt` if there are other users).
 6. Enter the main loop. It starts nothing until the hosts have reported their runners
    (`Agents.settled`), so a restart doesn't delete registrations that are in use.
 

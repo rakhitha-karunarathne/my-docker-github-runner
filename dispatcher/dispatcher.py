@@ -2797,10 +2797,15 @@ def write_users(path: Path, users: dict[str, dict]) -> None:
 
 
 def seed_default_owner() -> bool:
-    """Every start: the default owner (DASHBOARD_DEFAULT_OWNER, "admin") always exists and is an
-    owner. If it is missing, it is created with DASHBOARD_DEFAULT_PASSWORD, which must be
-    changed at the first sign-in. An existing one keeps its password. True if anything changed."""
+    """Every start: the default owner (DASHBOARD_DEFAULT_OWNER, "admin") always exists. Its
+    password must be changed at the first sign-in. On a first start (no users) it gets
+    DASHBOARD_DEFAULT_PASSWORD. Next to existing users it gets a random password, saved in
+    admin-password.txt next to the users file: a known password would let anyone who reaches the dashboard
+    first take an owner account. An existing account is left as it is, also one that is not an
+    owner: making whoever uses that name an owner is for an owner to decide (set-role). True if
+    the account was created."""
     name, password = DASHBOARD_DEFAULT_OWNER, DASHBOARD_DEFAULT_PASSWORD
+    pw_file = DASHBOARD_USERS_FILE.with_name("admin-password.txt")
     if not USERNAME_RE.fullmatch(name) or not password:
         log.error("dashboard: DASHBOARD_DEFAULT_OWNER / DASHBOARD_DEFAULT_PASSWORD invalid; "
                   "no default owner created")
@@ -2808,26 +2813,45 @@ def seed_default_owner() -> bool:
     with USERS_LOCK:
         users = load_users()
         u = users.get(name)
-        if u and u["role"] == "owner":
+        if u:
+            if u["role"] != "owner":
+                log.error("dashboard: the default owner %r is not an owner. An owner can make it one "
+                          "with: python /app/dispatcher.py set-role %s owner", name, name)
+                add_event("warning", "dashboard", f"default owner {name} is not an owner")
             return False
-        created = u is None
-        if created:
-            users[name] = new_user(hash_password(password), "owner", must_change=True)
-        else:
-            u["role"] = "owner"
+        first = not users
+        if not first:
+            password = secrets.token_urlsafe(12)
+            try:
+                write_secret_file(pw_file, password + "\n")
+            except OSError as e:
+                log.error("dashboard: can't write %s: %s", pw_file, e)
+                return False
+        users[name] = new_user(hash_password(password), "owner", must_change=True)
         try:
             write_users(DASHBOARD_USERS_FILE, users)
         except OSError as e:
             log.error("dashboard: can't set up the default owner in %s: %s", DASHBOARD_USERS_FILE, e)
             return False
-    if created:
+    if first:
         log.warning("dashboard: created the default owner %r with the default password. Sign in "
                     "now and choose a new password.", name)
-        add_event("warning", "dashboard", f"default owner {name} created; its password must be changed at first sign-in")
     else:
-        log.warning("dashboard: made the default owner %r an owner again", name)
-        add_event("warning", "dashboard", f"default owner {name} made an owner again")
+        log.warning("dashboard: created the default owner %r; its first password is in %s (on the "
+                    "host: secrets/dashboard/%s)", name, pw_file,
+                    pw_file.name)
+    add_event("warning", "dashboard", f"default owner {name} created; its password must be changed at first sign-in")
     return True
+
+
+def write_secret_file(path: Path, text: str) -> None:
+    """Write text readable by this user only (0600), replacing the file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
 
 
 def default_owner_protected(name: str, action: str, role: str = "") -> str | None:
