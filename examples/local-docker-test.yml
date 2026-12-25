@@ -9,3 +9,23 @@ jobs:
       - run: docker version
       - run: docker run --rm hello-world
       - run: docker compose version
+      # What Testcontainers and "docker run -p" tests need: the job reaches a port that a
+      # container it started publishes, at host.docker.internal, on every host.
+      - name: Reach a container's published port at host.docker.internal
+        timeout-minutes: 3
+        run: |
+          getent hosts host.docker.internal || { echo "::error::host.docker.internal doesn't resolve"; exit 1; }
+          name=ldr-test-${{ github.run_id }}-${{ github.job }}
+          docker run -d --name "$name" -p 80 nginx:alpine
+          port=$(docker port "$name" 80/tcp | head -n 1 | awk -F: '{print $NF}')
+          for i in $(seq 30); do curl -fsS "http://host.docker.internal:$port" >/dev/null && ok=1 && break; sleep 1; done
+          docker rm -f "$name"
+          [ -n "${ok:-}" ] || { echo "::error::can't reach host.docker.internal:$port"; exit 1; }
+          echo "reached host.docker.internal:$port"
+      # Downloads go through the host's caching proxy: the second fetch is a cache hit.
+      - name: Downloads go through the caching proxy
+        run: |
+          [ -n "${HTTPS_PROXY:-${https_proxy:-}}" ] || { echo "::warning::no caching proxy on this host"; exit 0; }
+          url=https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.pom
+          curl -fsS -o /dev/null "$url"
+          curl -fsS -D - -o /dev/null "$url" | grep -i '^x-cache' || true

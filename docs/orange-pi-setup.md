@@ -75,12 +75,18 @@ older one has no `CLAIM_DELAY_SECONDS`, and ignores jobs with a job type label.
    bash deploy.sh
    ```
 
-4. Open the dashboard from your computer, then go to `http://localhost:8081`. Sign in with
-   `admin` / `admin` and choose your own password:
+4. Open the dashboard from your computer at the address `deploy.sh` printed, such as
+   `http://192.168.1.31:8080`. Sign in with `admin` / `admin` and choose your own password
+   right away: it is plain HTTP, and until then anyone on the network can take the account.
+   To keep other computers out afterwards, switch that off in **settings**, and open it
+   through SSH instead, at `http://localhost:8081`:
 
    ```
    ssh -L 8081:localhost:8080 pi@opi1
    ```
+
+   If something else on the board already uses port 8080 (Dozzle does), set `DASHBOARD_PORT`,
+   for example to `8090`.
 
 5. Check in the dashboard that **Docker hosts** shows `opi1` online, and that **images** lists
    `frontend` and `backend`. `docker compose logs proxy` should contain `gateway: on`.
@@ -138,7 +144,13 @@ caches fill.
 
 - **Updating:** pause new jobs, wait for the running ones, then on the main board run
   `git pull`, `bash deploy.sh` and `bash scripts/update-hosts.sh opi2 opi3 opi4 opi5 opi6`. The
-  last one needs SSH access from the main board to the others with a key.
+  last one needs SSH access from the main board to the others with a key. To update without
+  stopping jobs, restart only what changed, and the agents when idle: see
+  [Updating](multi-machine-setup.md#3-updating).
+- **The boards also run a Docker Swarm?** The runner system runs next to it with plain
+  `docker compose`. Swarm services that publish a port in host mode (Dozzle: 8080) take that
+  port on every board, so move the dashboard with `DASHBOARD_PORT`. On manager boards, change
+  Docker (such as `limit-docker-disk.sh`) one board at a time, so the swarm keeps its quorum.
 - **Another runner image:** see [Runner images](../README.md#runner-images). Add it to
   `RUNNER_IMAGES` on every board that should run those jobs.
 - **Problems:** see Troubleshooting in [multi-machine-setup.md](multi-machine-setup.md#7-troubleshooting).
