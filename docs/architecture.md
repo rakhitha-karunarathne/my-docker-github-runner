@@ -181,6 +181,10 @@ sequenceDiagram
 - **Reap** (each cycle): the agents remove exited, dead and stuck "created" containers,
   and the dispatcher deletes their registrations. It also has runners removed that are still idle after
   `IDLE_TIMEOUT_SECONDS`, and processes `pending_deletes` (R-RUN-7).
+- **What jobs leave behind** (each agent round): containers and networks that a job made on the
+  host's Docker are removed once their runner is gone. `runner/docker-label.sh` labels them
+  with the runner's container id; Compose projects are known by their folder. See the README,
+  "Containers that jobs start".
 
 ### 3.3 Polling and API budget
 

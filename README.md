@@ -140,7 +140,8 @@ The dispatcher serves it, and it shows:
 **Force kill** (local running jobs and runner containers): stops that runner
 container within seconds, after a confirmation warning. GitHub then marks the job
 **failed** with a generic "runner lost communication / shutdown" message. It
-doesn't say who stopped it, and containers the job started itself keep running.
+doesn't say who stopped it. The agent then removes the containers the job started
+itself (see [Containers that jobs start](#containers-that-jobs-start)).
 For a clean "Canceled by you" record, use GitHub's **Cancel workflow** button
 (the "open ↗" link) instead. Kills are listed under Security events.
 
@@ -608,6 +609,27 @@ tool's host, or one that wants a client certificate, can be added to
 `TCP_REFRESH_UNMODIFIED` = checked upstream, unchanged, from cache; `TCP_MISS` =
 downloaded). Query strings are left out, as they can hold signed tokens.
 
+### Containers that jobs start
+
+Jobs use the host's Docker, so a container they start isn't part of the runner. When the
+runner is gone (the job ended, was cancelled or was killed), its host's agent removes what
+the job left behind:
+
+- Containers from `docker run` and `docker create`, service containers, and networks from
+  `docker network create`. The runner's `docker` command labels them with their runner
+  (`gh-dispatcher.job-of`).
+- Compose projects in the job's work folder, once no runner that was there when they
+  started is left. On a busy host that can take until the jobs running next to it end.
+
+Anonymous volumes go with their container; named volumes are never removed. These containers stay:
+
+- with the restart policy `always` or `unless-stopped`, so a job can deploy something;
+- with the label `ldr.keep=true`, such as `docker run -d --label ldr.keep=true ...`;
+- made in another way than the `docker` command, for example by a program that talks to
+  Docker itself, or by `docker buildx`. Testcontainers removes its own.
+
+Containers left behind before a host got this version have no label. Remove those by hand once.
+
 ### Docker Hub mirror
 
 Image pulls (`services:`, `container:`, Testcontainers, `docker run` in a step)
@@ -666,8 +688,9 @@ What the watchdog can and can't do:
   failed once the runner stops responding. It doesn't call "cancel run",
   because that would need Actions **write** permission.
 - Containers that a job started on the host Docker itself (for example
-  `docker run -d ...` in a step) aren't children of the runner, so they aren't
-  killed automatically. Check `docker ps` after such an event.
+  `docker run -d ...` in a step) are removed by the agent once the runner is gone,
+  with the exceptions under [Containers that jobs start](#containers-that-jobs-start).
+  Check `docker ps` after such an event.
 - **Making a repo public also makes its past Actions logs public.** Make sure
   logs never print secrets before you flip a repo to public.
 

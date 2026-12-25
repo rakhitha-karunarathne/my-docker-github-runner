@@ -896,6 +896,109 @@ class RunnerProgress(unittest.TestCase):
         self.assertEqual(D.runner_progress(c, seen)["step"], "Run it's")
 
 
+class JobLeftovers(unittest.TestCase):
+    """Containers that jobs made, on a fake Docker that filters by label as the real one does."""
+    LIVE, GONE = "a" * 12, "b" * 12
+
+    def setUp(self):
+        self.all, self.nets, self.policy = [], [], {}
+        self.dk = mock.Mock()
+        self.dk.api.containers.side_effect = self.containers
+        self.dk.api.networks.side_effect = lambda filters: self.match(self.nets, filters["label"])
+        self.dk.containers.get.side_effect = self.get
+        self.dk.api.remove_network.side_effect = lambda i: self.nets.remove(next(n for n in self.nets if n["Id"] == i))
+
+    @staticmethod
+    def match(items, label):
+        k, _, v = label.partition("=")
+        return [x for x in items if k in x["Labels"] and (not v or x["Labels"][k] == v)]
+
+    def containers(self, all=True, filters=None):
+        if "network" in filters:
+            return [c for c in self.all if c["net"] == filters["network"]]
+        return self.match(self.all, filters["label"])
+
+    def get(self, cid):
+        box = mock.Mock(attrs={"HostConfig": {"RestartPolicy": {"Name": self.policy.get(cid, "no")}}})
+
+        def remove(force, v):
+            self.assertTrue(force and v)
+            self.all = [c for c in self.all if c["Id"] != cid]
+        box.remove.side_effect = remove
+        return box
+
+    def add(self, name, created=100, state="running", net="", policy="no", **labels):
+        cid = (name if len(name) == 12 else name.ljust(12, "_")) + "0" * 52
+        self.all.append({"Id": cid, "Names": ["/" + name], "Created": created, "State": state, "Image": "x",
+                         "net": net, "Labels": {k.replace("__", "."): v for k, v in labels.items()}})
+        self.policy[cid] = policy
+
+    def runner(self, cid, **kw):
+        self.add(cid, **kw)
+        self.all[-1]["Labels"][D.L_APP] = "ldr"
+
+    def made(self, name, of=None, folder=None, keep=False, **kw):
+        self.add(name, **kw)
+        lb = self.all[-1]["Labels"]
+        lb.update({D.L_JOB_OF: of} if of else {})
+        lb.update({D.L_COMPOSE_DIR: folder, D.L_COMPOSE_PROJECT: "p"} if folder else {})
+        lb.update({D.KEEP_LABEL: "true"} if keep else {})
+
+    def clean(self):
+        D.clean_job_leftovers(self.dk)
+        return sorted(c["Names"][0][1:] for c in self.all if D.L_APP not in c["Labels"])
+
+    def test_labelled_containers_go_with_their_runner(self):
+        self.runner(self.LIVE)
+        self.made("busy", of=self.LIVE)
+        self.made("left", of=self.GONE)
+        self.add("users-own")
+        self.assertEqual(self.clean(), ["busy", "users-own"])
+
+    def test_finished_runner_counts_as_gone(self):
+        self.runner(self.LIVE, state="exited")
+        self.made("left", of=self.LIVE)
+        self.assertEqual(self.clean(), [])
+
+    def test_compose_of_a_job_goes_when_no_runner_is_as_old(self):
+        self.runner(self.LIVE, created=200)
+        self.made("old", folder="/home/runner/_work/r/r", created=150)
+        self.made("same", folder="/home/runner/_work/r/r", created=200)
+        self.made("newer", folder="/home/runner/_work/r/r", created=250)
+        self.made("own", folder="D:\\dev\\app", created=150)
+        self.made("alike", folder="/home/runner/_workshop", created=150)
+        self.assertEqual(self.clean(), ["alike", "newer", "own", "same"])
+
+    def test_deployed_and_kept_containers_stay(self):
+        self.made("a", of=self.GONE, policy="unless-stopped")
+        self.made("b", folder="/home/runner/_work/r/r", policy="always")
+        self.made("c", of=self.GONE, keep=True)
+        self.made("d", of=self.GONE, policy="on-failure")
+        self.assertEqual(self.clean(), ["a", "b", "c"])
+
+    def test_networks(self):
+        self.runner(self.LIVE, created=200)
+        self.nets = [{"Id": i, "Name": i, "Labels": lb} for i, lb in [
+            ("live", {D.L_JOB_OF: self.LIVE}), ("gone", {D.L_JOB_OF: self.GONE}),
+            ("in-use", {D.L_JOB_OF: self.GONE}), ("compose", {D.L_COMPOSE_PROJECT: "p"}),
+            ("other", {D.L_COMPOSE_PROJECT: "q"})]]
+        self.made("kept", of=self.GONE, net="in-use", policy="always")
+        self.made("web", folder="/home/runner/_work/r/r", net="compose")
+        self.clean()
+        self.assertEqual([n["Id"] for n in self.nets], ["live", "in-use", "other"])
+
+    def test_runners_are_listed_last(self):
+        """Else a runner that starts in between, and its job's container, would look left over."""
+        self.clean()
+        asked = [c.kwargs["filters"]["label"] for c in self.dk.api.containers.call_args_list]
+        self.assertEqual(asked, [D.L_JOB_OF, D.L_COMPOSE_DIR, D.L_APP])
+
+    def test_docker_trouble_is_not_fatal(self):
+        self.dk.api.containers.side_effect = OSError("busy")
+        with self.assertLogs("dispatcher", "WARNING"):
+            D.clean_job_leftovers(self.dk)
+
+
 class AgentStep(unittest.TestCase):
     def test_reports_cleans_up_and_runs_commands(self):
         live, done = container("ldr-r-live"), container("ldr-r-done", status="exited")
