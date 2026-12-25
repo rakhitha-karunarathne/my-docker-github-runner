@@ -64,8 +64,28 @@ You aren't an admin there, so you can't register runners.
 private repos. The token then can't touch public repos at all, but you must add
 each new private repo to the token yourself.
 
-The token stays inside the dispatcher container. Runner containers only receive
-a one-time JIT registration, never the token.
+The dispatcher never passes the token on: runner containers and the agents on other hosts only
+receive a one-time JIT registration.
+
+### Keep tokens and keys safe
+
+- **Never commit them.** This repository may be public. Git ignores `.env` and everything in
+  `secrets/`; don't force-add those files, and don't put a token in a Dockerfile under
+  `images/`, a workflow, an issue or an AI chat.
+- **They are plain text.** Anyone who can read `secrets/tokens/` can use the tokens. Don't share,
+  sync or zip the project folder with its `secrets/` and `.env` in it. On Linux, run
+  `chmod 600 secrets/tokens/*.txt`.
+- **Tokens belong only on the dispatcher's machine.** The other hosts need just their own agent
+  key, which works only with your dispatcher.
+- **Jobs on the dispatcher's machine could read them.** Jobs can use Docker there, and with it reach
+  any file on that machine. The token isn't handed to them, but a malicious workflow or dependency
+  could get it. To rule that out, run no jobs there: set its max runners to 0, or use
+  `COMPOSE_PROFILES=dispatcher`.
+- **Give each dispatcher its own tokens**, limited to the repos it serves, so you can revoke one
+  without stopping the other.
+- **If a token may have leaked**, revoke it on GitHub at once (Settings → Developer settings →
+  Personal access tokens), then put a new one in the file. Deleting it from a commit isn't enough.
+  For an agent key, use **manage** > **New key** in the dashboard.
 
 ## 2. Configure and start
 

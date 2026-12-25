@@ -64,6 +64,11 @@ older one has no `CLAIM_DELAY_SECONDS`, and ignores jobs with a job type label.
    chmod 600 secrets/tokens/*.txt
    ```
 
+   Tokens go **only on this board**, never on the others, and never into Git. They are plain text,
+   and jobs that run on this board could read them. See
+   [Keep tokens and keys safe](../README.md#keep-tokens-and-keys-safe). With five other boards for the
+   jobs, you can later set this one's max runners to 0 to rule that out.
+
 3. Deploy. The board builds all images itself, for ARM64, so the first time takes a while:
 
    ```
@@ -89,13 +94,17 @@ As soon as this board is online, it takes **every** queued job labelled `[self-h
 local-docker]` of the owners with a token here. To keep it to your test at first, limit the token
 to one test repo, or click **pause new jobs** when you don't want any.
 
+Android jobs can't run here. Before a repo with Android jobs is served by this board, those jobs need
+`x64` in `runs-on`, or `android` once the Windows side has that image. Otherwise they may start here
+and fail.
+
 ## 3. The other boards
 
 For each one, after section 1:
 
 1. In the dashboard: **Docker hosts** > **add host**, with an id such as `opi2` and 2 runners. The
    dialog shows a key, a certificate and lines for `.env`. The key is shown only once.
-2. On the board, save them:
+2. On the board, save them. The key is a secret: copy it over SSH, not through a chat or Git.
 
    ```
    mkdir -p secrets/agent
