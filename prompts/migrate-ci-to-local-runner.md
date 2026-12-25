@@ -188,7 +188,11 @@ Add these setup steps **unconditionally**, not only for the local runner. They'r
   - Keep `actions/cache` for project folders (e.g. `node_modules`, build
     outputs) only if they are small; they too restore at home-connection speed.
 - **Docker layer cache:** `cache-from: type=gha` / `cache-to: type=gha,mode=max`
-  in `docker/build-push-action` works; local layer cache also persists on the host.
+  in `docker/build-push-action` works; local layer cache also persists on the host, but each
+  of my hosts has its own. Downloads inside a build (`RUN npm ci`, `RUN mvn ...`) don't go through my
+  caching proxy, so only layers save them: the Dockerfile should copy the dependency files and
+  install before it copies the rest of the code. If one doesn't, suggest that in your answer
+  instead of changing it.
 - **Disk-cleanup steps** written for GitHub runners (e.g. deleting
   `/usr/share/dotnet`, `/opt/ghc`, the "free disk space" actions): remove them or
   gate them with `if: ${{ vars.USE_GITHUB_RUNNER == 'true' }}`. They would
@@ -356,6 +360,8 @@ LABEL ldr.skip-caches="android-sdk"
   caches, which are persistent already.
 - Nothing in the folders under persistent volumes (`~/.gradle`, `~/_work/_tool`, `~/.cache`,
   `~/.npm`, `~/.m2`): an existing volume hides what the image has there.
+  Install tools in a system folder such as `/usr/local`. The caches themselves keep working with
+  this image, and are shared with the repo's jobs that use other images.
 
 With it, tell me these steps, filled in:
 1. Save it as `images/<name>/Dockerfile` in the runner project.

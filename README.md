@@ -394,6 +394,33 @@ should get, and write the Dockerfile if the repo is worth its own image.
 - The images live here and not in the job repos, because building one runs its commands on the
   Docker host, outside the checks that jobs get.
 
+**Caching keeps working** with any of these images:
+
+| Cache | With another image than the standard one |
+|---|---|
+| Gradle, Maven, npm, `~/.cache`, tools from `actions/setup-*` | The same volumes, shared by all images of a repo |
+| Caching proxy | The same: the standard image's entrypoint sets it up |
+| Android SDK | A volume per image, because it starts as a copy of the image's SDK. Not mounted with `ldr.skip-caches="android-sdk"` |
+
+Two things would break it:
+
+- **Not building on the standard image**, or replacing its `ENTRYPOINT`: the proxy's setup is lost, and the
+  runner may not start at all.
+- **Installing something into a cached folder** (`~/.gradle`, `~/.m2`, `~/.npm`, `~/.cache`,
+  `~/_work/_tool`): the cache volume hides it. Install tools in a system folder such as `/usr/local`.
+
+### Dockerfiles that jobs build
+
+A Dockerfile in a job's own repo, built with `docker build` in a step, is something else and needs no
+setup here. For its caching:
+
+- Docker's layer cache stays on the host, and each host has its own. The first build on each host is
+  slower, and a [Docker clean-up](#docker-hosts) deletes older layers.
+- Docker Hub base images come from the [Docker Hub mirror](#docker-hub-mirror), on hosts whose Docker is set to use it.
+- Downloads inside the build, such as `RUN npm ci`, use neither the caching proxy nor the cache
+  volumes. Only the layer cache saves them, so copy the dependency files and install first, and
+  copy the rest of the code after that.
+
 ### Persistent download caches
 
 Runner containers are thrown away after each job, but what tools download is
