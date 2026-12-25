@@ -28,12 +28,13 @@ services:
       - ./secrets/dashboard:/run/secrets/dashboard
       # Gives this machine's own agent its key and the dispatcher's certificate
       - local-agent:/run/ldr-local-agent
-    # Dashboard: published on localhost only, and needs a sign-in.
+    # Dashboard: needs a sign-in. Published on localhost only, unless DASHBOARD_PUBLISH says
+    # otherwise (with DASHBOARD_ALLOWED_HOSTS; see README "Reaching it from elsewhere").
     # Agents on other machines: HTTPS with a pinned certificate and a key per host. Set
     # AGENT_PUBLISH to this machine's LAN address (or 0.0.0.0 behind a firewall rule for
     # the private network); see docs/multi-machine-setup.md.
     ports:
-      - "127.0.0.1:${DASHBOARD_PORT:-8080}:${DASHBOARD_PORT:-8080}"
+      - "${DASHBOARD_PUBLISH:-127.0.0.1}:${DASHBOARD_PORT:-8080}:${DASHBOARD_PORT:-8080}"
       - "${AGENT_PUBLISH:-127.0.0.1}:${AGENT_PUBLISH_PORT:-8443}:8443"
     healthcheck:
       test: ["CMD", "python", "-c", "import os,urllib.request; urllib.request.urlopen('http://localhost:%s/healthz' % os.environ.get('DASHBOARD_PORT','8080'), timeout=5)"]

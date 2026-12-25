@@ -89,6 +89,7 @@
   dialog label { display: block; font-size: 13px; margin: 12px 0 4px; }
   dialog input { width: 100%; font: inherit; padding: 7px 10px; color: var(--text); background: var(--bg);
                  border: 1px solid var(--line); border-radius: 8px; }
+  dialog input[type=checkbox] { width: auto; margin: 0 6px 0 0; vertical-align: -2px; }
   dialog .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
   dialog .row button { font: inherit; padding: 6px 14px; border-radius: 8px; cursor: pointer;
                        border: 1px solid var(--line); background: transparent; color: var(--text); }
@@ -221,6 +222,8 @@
     <label for="setCpus">CPUs per runner <span class="muted">(e.g. 2, 1.5; empty = no limit)</span></label>
     <input id="setCpus" placeholder="no limit" maxlength="10" autocomplete="off" inputmode="decimal">
     <div class="sub setinfo" id="infoCpus"></div>
+    <label><input type="checkbox" id="setExternal"> Allow opening the dashboard from other computers</label>
+    <div class="sub setinfo" id="infoExternal"></div>
     <div id="settingsMsg" class="dmsg" role="status"></div>
     <div class="row">
       <button type="button" id="settingsReset">Reset all to defaults</button>
@@ -733,8 +736,17 @@ async function manage(body, confirmText) {
 const SETTING_FIELDS = { runner_memory: ["setMem", "infoMem"],
                          runner_cpus: ["setCpus", "infoCpus"] };
 let settingsShown = {};
-function showSettings(s) {
+let clientLocal = true;
+function showSettings(s, local) {
   settingsShown = {};
+  if (local !== undefined) clientLocal = local;
+  const ext = s.external_access;
+  if (ext) {
+    $("setExternal").checked = settingsShown.external_access = !!ext.value;
+    $("infoExternal").textContent = "Plain HTTP: only on a network you trust. Only works if the port is " +
+      "published for other computers (DASHBOARD_PUBLISH). " +
+      (ext.overridden ? `Changed here. Default: ${ext.default ? "on" : "off"}.` : `Using the default (${ext.default ? "on" : "off"}).`);
+  }
   for (const [key, [input, info]] of Object.entries(SETTING_FIELDS)) {
     const v = s[key]; if (!v) continue;
     $(input).value = v.value; settingsShown[key] = String(v.value);
@@ -747,13 +759,18 @@ async function loadSettings() {
   if (r.status === 401) { location.href = "/login?e=expired"; return; }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) return say("settingsMsg", j.message || `Failed (${r.status}).`, "err");
-  showSettings(j.settings || {});
+  showSettings(j.settings || {}, j.client_local);
 }
 async function saveSettings(body) {
+  if (body.external_access === false && !clientLocal &&
+      !confirm("You are on another computer: once this is off, this page stops working here. To turn it " +
+               "back on, open the dashboard on the dispatcher's machine (or through an SSH tunnel), or run " +
+               "\"docker compose exec dispatcher python /app/dispatcher.py external-access on\" there. Turn it off?"))
+    return;
   const [ok, status, j] = await api("/api/settings", body);
   say("settingsMsg", j.message || (ok ? "Saved." : `Failed (${status}).`), ok ? "ok" : "err");
-  if (ok && j.settings) showSettings(j.settings);
-  if (ok) poll();
+  if (ok && j.settings) showSettings(j.settings, j.client_local);
+  if (ok && !(body.external_access === false && !clientLocal)) poll();
 }
 $("settingsOpen").addEventListener("click", () => {
   say("settingsMsg", ""); $("settingsDialog").showModal(); loadSettings();
@@ -768,6 +785,7 @@ $("settingsForm").addEventListener("submit", ev => {
   const body = {};
   if ($("setMem").value.trim() !== settingsShown.runner_memory) body.runner_memory = $("setMem").value.trim();
   if ($("setCpus").value.trim() !== settingsShown.runner_cpus) body.runner_cpus = $("setCpus").value.trim();
+  if ($("setExternal").checked !== settingsShown.external_access) body.external_access = $("setExternal").checked;
   if (!Object.keys(body).length) return say("settingsMsg", "Nothing changed.");
   saveSettings(body);
 });

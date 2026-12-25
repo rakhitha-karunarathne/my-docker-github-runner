@@ -112,7 +112,7 @@ never be able to run code on the machine.
 | R-AUTH-2 | Sign in with a username and password. Users who turned on two-factor sign-in also need a 6-digit **TOTP** code (RFC 6238, works with standard authenticator apps). |
 | R-AUTH-3 | Sign-in is **stateless**: the server issues a signed **JWT** (HS256) and keeps no session list. Tokens expire after `DASHBOARD_TOKEN_HOURS` and survive dispatcher restarts. |
 | R-AUTH-4 | Changing or resetting a user's password, or removing the user, must invalidate all of that user's existing tokens immediately. |
-| R-AUTH-5 | **Default owner:** when there are no users, create an owner (`admin` / `admin` by default, configurable) on first start. |
+| R-AUTH-5 | **Default owner:** an owner called `admin` (configurable) always exists. At every start, create it with the default password (`admin`, configurable) if it is missing, and make it an owner again if it isn't one. It can't be removed or made a normal user. |
 | R-AUTH-6 | **Every first password is temporary.** New users (seeded, added by an owner, or added with the command) and reset users must choose their own password at the next sign-in. Until they do, the server allows only changing the password and signing out. |
 | R-AUTH-7 | Two roles. **Owner:** everything a user can do, plus add users, change roles, reset passwords, turn off a user's two-factor sign-in, and remove users. **User:** dashboard and force kill, plus their own account. |
 | R-AUTH-8 | At least one owner must always exist. Owners can't remove themselves. |
@@ -133,7 +133,7 @@ never be able to run code on the machine.
 | R-SEC-5 | Every state-changing request needs a CSRF token derived from the sign-in token, plus a same-origin check. Reject requests whose `Host` header isn't an allowed host (blocks DNS rebinding). |
 | R-SEC-6 | Each TOTP code (time step) is accepted at most once per user. |
 | R-SEC-7 | Send restrictive response headers on all pages: CSP (`default-src 'none'`, `frame-ancestors 'none'`, `form-action 'self'`), `X-Frame-Options: DENY`, `nosniff`, `no-store`, `Referrer-Policy: same-origin`. |
-| R-SEC-8 | Publish the dashboard on `127.0.0.1` only. |
+| R-SEC-8 | Owners decide whether other computers may open the dashboard, with a setting they change in the dashboard (default `DASHBOARD_EXTERNAL`, on). While it is off, refuse every request that doesn't come from the machine itself. `DASHBOARD_PUBLISH=127.0.0.1` keeps the port off the network entirely. |
 | R-SEC-9 | Record security-relevant actions (refused or killed runners, force kills, user and two-factor changes) as dashboard security events and in the logs. |
 
 ## 4. Non-functional requirements

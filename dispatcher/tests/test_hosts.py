@@ -72,6 +72,13 @@ class AgentsConfig(TempAgents):
         self.assertEqual((cfg["badlimit"]["max_runners"], cfg["badlimit"]["drain"]), (0, False))
         self.assertEqual((cfg["badlimit"]["runner_memory"], cfg["badlimit"]["runner_cpus"]), (None, "2"))
 
+    def test_a_save_with_the_same_time_stamp_is_still_seen(self):
+        self.configure(dell=2)
+        stamp = self.path.stat().st_mtime_ns
+        D.save_agents_config(host_config(dell=2, nuc=1))
+        D.os.utime(self.path, ns=(stamp, stamp))             # as if saved in the same tick
+        self.assertEqual(sorted(self.agents.config()), ["dell", "nuc"])
+
     def test_unreadable_file_means_no_hosts(self):
         self.path.write_text("{nope")
         self.assertEqual(D.load_agents_config(), {})

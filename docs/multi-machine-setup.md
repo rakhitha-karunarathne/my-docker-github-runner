@@ -156,12 +156,15 @@ the Compose plugin. x64 and ARM64 both work; the images are built on the machine
 - **Port:** set `AGENT_PUBLISH` to the main machine's LAN address, give it a fixed address
   (a DHCP reservation), and use that in the other hosts' `DISPATCHER_URL`. Ports published by
   Docker bypass `ufw`, so a `ufw` rule doesn't protect this one. Callers need a host's key.
-- **Dashboard:** it listens on `127.0.0.1` of the main machine. From another computer, open it
-  through SSH, then go to `http://localhost:8081`:
+- **Dashboard:** other computers open it at `http://<main machine>:8080`, which `deploy.sh`
+  prints. Owners can switch that off in the dashboard settings; then open it through SSH,
+  at `http://localhost:8081`:
 
   ```
   ssh -L 8081:localhost:8080 <user>@<main machine>
   ```
+
+  See "Reaching it from elsewhere" in the README.
 
 - **Disk:** if Docker's storage is on the disk the machine boots from, a full disk stops the
   whole machine. Before the first deploy, or later while no jobs run, give Docker a fixed
@@ -205,6 +208,31 @@ A complete example for a cluster of ARM64 boards is in
 
 Update all hosts to the same version of this repository. A dispatcher refuses an agent that
 speaks another version, and the dashboard shows that host as **needs update**.
+
+- **Only the dispatcher, without stopping jobs.** For a change to the dispatcher alone (the
+  dashboard, choosing hosts), rebuild and restart just that container on the main machine.
+  Runners and agents keep going:
+
+  ```
+  docker compose build dispatcher
+  docker compose up -d --no-deps dispatcher
+  ```
+
+  The agents share the dispatcher's image, but keep running the code they started with. The
+  dashboard then says the host *runs another version of this software*. They still get jobs.
+  Restart them when idle (next point). Changes to how runners are started (for example
+  `host.docker.internal`) only apply once the agent is restarted.
+- **Restart a host when idle.** **Drain** the host in the dashboard, so it takes no new jobs
+  and its running ones finish. When it shows no runners, restart its containers, then click
+  **take new jobs**. For the agent alone:
+
+  ```
+  docker compose up -d --no-deps agent
+  ```
+
+  An agent that stops leaves its runners running, and picks them up again when it starts. So
+  restarting an agent over running jobs doesn't stop them. Only a start that is under way at
+  that moment is lost, and the dispatcher starts that job again. Draining first avoids even that.
 
 **Coming from a version without `COMPOSE_PROFILES`:** pause new jobs, wait for the running ones
 to finish, and deploy every host. The deploy script adds the setting to `.env` by itself.
@@ -313,3 +341,11 @@ jobs:
 - **"Docker doesn't answer"** for a host: Docker is there but too busy, usually with large
   images or new cache volumes. The host gets jobs again by itself. If it stays, restart Docker.
 - **"no runner image"** for a host: build it there with `deploy.cmd`.
+- **"runs another version of this software"** for a host: see "Only the dispatcher, without
+  stopping jobs" in [Updating](#3-updating).
+- **Jobs can't resolve `host.docker.internal`** (Testcontainers: "Could not connect to Ryuk"):
+  the host's agent predates the mapping it adds on Docker Engine. Update and restart the agent.
+- **A host that was removed, or added a moment ago, isn't seen:** fixed. The dispatcher reads
+  `agents.json` again when the file is replaced, not only when its time stamp changes. Before,
+  two saves in the same tick (for example `add-host` and `remove-host` straight after each other)
+  could leave the dispatcher on the old list, so a removed host was still accepted.

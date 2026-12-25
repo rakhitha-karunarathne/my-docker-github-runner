@@ -60,7 +60,9 @@ flowchart LR
 
 Nothing listens for GitHub: the dispatcher only makes outgoing calls (R-POLL-1).
 Agents also only make outgoing calls, to the dispatcher.
-The dashboard port is published on `127.0.0.1` only (R-SEC-8).
+The dashboard port is published on `DASHBOARD_PUBLISH` (`127.0.0.1` unless set; `deploy.sh`
+sets `0.0.0.0` on Linux). Requests from other computers are refused while the owners' switch
+`external_access` is off (R-SEC-8).
 
 ## 2. Repository layout
 
@@ -115,8 +117,8 @@ code 3 (R-PRIV-5).
 3. Set up this machine's own agent if the profile `agent` is on (`ensure_local_agent`): make a
    key, and put it and the certificate in the `local-agent` volume.
 4. Start the watchdog thread and the agents' HTTPS server.
-5. Start the dashboard: load or create `jwt.key`, and seed the default owner if
-   there are no users (R-AUTH-5).
+5. Start the dashboard: load or create `jwt.key`, and make sure the default owner
+   exists and is an owner (R-AUTH-5).
 6. Enter the main loop. It starts nothing until the hosts have reported their runners
    (`Agents.settled`), so a restart doesn't delete registrations that are in use.
 
@@ -233,6 +235,8 @@ agent gets its key from the dispatcher through the `local-agent` volume and reac
 - **Starting** (`spawn`): the dispatcher checks the repo is private and registers the
   JIT runner, then queues a start command for that host. The agent runs `start_runner`, so
   cache slots, the caching proxy and the gateway are resolved on the host that runs the runner.
+  So is `host.docker.internal`: on Docker Engine it is mapped to `host-gateway` (`host_alias`),
+  and Docker Desktop has it built in.
 - **Sync** (`POST /agent/v1/sync`, HTTPS, every `AGENT_SYNC_SECONDS`): the agent sends
   its runner containers, cache volume names, health (`host_stats`: memory, CPU, Docker's disk,
   temperature, versions), progress of starts and jobs, start results and removed runners. It gets its commands (start, kill), and for each of its repos how long ago
@@ -318,8 +322,9 @@ only the agent can reach it):
 | GET, PUT | `/v1/settings` | `max_mb` and `extensions` (one comma-separated string); `null` resets one to its default |
 | POST | `/v1/cleanup` | `{older_than_days, dry_run}`: deletes files downloaded before that, or only counts them |
 
-Every request first passes a **Host allow-list** check (localhost and
-`DASHBOARD_ALLOWED_HOSTS`). Every POST also passes an **Origin** check. Signed-in
+Every request first passes a **Host** check (localhost or an IP address, any port, or a name
+in `DASHBOARD_ALLOWED_HOSTS`) and, unless it comes from the machine itself (loopback or the
+container's gateway), the `external_access` switch. Every POST also passes an **Origin** check. Signed-in
 POSTs need the **CSRF token** in `X-CSRF-Token`, and JSON POSTs need
 `Content-Type: application/json` and a body of at most 4 KiB (R-SEC-5).
 
@@ -428,7 +433,7 @@ cookie.
 | Users | `secrets/dashboard/users.txt`, mounted read-write | `name:scrypt$N$r$p$salt$hash[:totp=BASE32][:role=owner][:change=1]`, one line per user. scrypt N=2^14, r=8, p=1, a 16-byte salt, a 32-byte key. |
 | Token signing key | `secrets/dashboard/jwt.key` | Base64 of 32 random bytes. |
 | Runner setting overrides | `secrets/dashboard/settings.json` | Only the settings changed in the dashboard; the rest use `.env`. |
-| Docker hosts | `secrets/dashboard/agents.json` | Per host: SHA-256 of its key, max runners, drain, its own memory and CPU limits. Written by the dashboard, `add-host`, and the dispatcher for its own machine. |
+| Docker hosts | `secrets/dashboard/agents.json` | Per host: SHA-256 of its key, max runners, drain, its own memory and CPU limits. Written by the dashboard, `add-host`, and the dispatcher for its own machine, always by replacing the file. Read again when its inode, size or time stamp changes: the time stamp alone misses a second save in the same tick. |
 | Agents' TLS certificate and key | `secrets/dashboard/agent-tls.crt`, `agent-tls.key` | Self-signed, made on first start, valid 10 years. Agents pin the certificate. |
 | Own machine's agent key and certificate | Docker volume `<prefix>-local-agent` | Written by the dispatcher, read-only for the agent. |
 | On a host without the dispatcher | `secrets/agent/agent.key`, `dispatcher.crt`, mounted read-only | Its key and the pinned certificate. |
@@ -454,7 +459,7 @@ Runner containers keep no other state; each is removed after its job.
 | Password guessing | scrypt hashing, lockout per username, the same error for every failure, optional TOTP. |
 | Token forgery or confusion | HS256 only, a fixed header, the `use` claim, expiry, a password-version binding. |
 | Stolen token | Tokens expire; a password change or reset revokes all of a user's tokens; deleting `jwt.key` revokes all tokens. |
-| Default credentials | The seeded owner must change the password before anything else works; the dashboard listens on `127.0.0.1` only. |
+| Default credentials | The seeded owner must change the password before anything else works; owners can refuse other computers with the `external_access` switch. |
 
 **Trust boundary:** runner containers get the host Docker socket, which is
 root-equivalent on the Docker Desktop VM, or on the whole machine with Docker on Linux. So a job
@@ -497,7 +502,7 @@ All settings come from environment variables (see `.env.example`):
 - **Polling:** `POLL_SECONDS`, `IDLE_POLL_SECONDS`, `HOT_HOLD_SECONDS`,
   `REPO_REFRESH_SECONDS`.
 - **Watchdog:** `WATCHDOG_SECONDS`, `WATCHDOG_FAIL_CLOSED_SECONDS`.
-- **Dashboard:** `DASHBOARD_PORT`, `DASHBOARD_ALLOWED_HOSTS`,
+- **Dashboard:** `DASHBOARD_PORT`, `DASHBOARD_PUBLISH`, `DASHBOARD_EXTERNAL`, `DASHBOARD_ALLOWED_HOSTS`,
   `DASHBOARD_TOKEN_HOURS`, `DASHBOARD_COOKIE_SECURE`, `DASHBOARD_DEFAULT_OWNER`,
   `DASHBOARD_DEFAULT_PASSWORD`, `DASHBOARD_USERS_FILE`, `DASHBOARD_JWT_KEY_FILE`.
 

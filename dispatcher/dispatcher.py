@@ -241,6 +241,9 @@ DASHBOARD_SETTINGS_FILE = Path(os.environ.get("DASHBOARD_SETTINGS_FILE", "/run/s
 DASHBOARD_JWT_KEY_FILE = Path(os.environ.get("DASHBOARD_JWT_KEY_FILE", "/run/secrets/dashboard/jwt.key"))
 # Set to true only when the dashboard is served over HTTPS (e.g. behind a proxy)
 DASHBOARD_COOKIE_SECURE = os.environ.get("DASHBOARD_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
+# Whether other computers may open the dashboard, if its port is published for them
+# (DASHBOARD_PUBLISH). Default for the owners' switch in the dashboard settings.
+DASHBOARD_EXTERNAL = os.environ.get("DASHBOARD_EXTERNAL", "true").strip().lower() not in ("0", "false", "no", "off")
 # security-relevant events shown on the dashboard (deque.append is thread-safe)
 EVENTS: deque = deque(maxlen=50)
 
@@ -643,6 +646,7 @@ def start_runner(dk: docker.DockerClient, sock_gid: int, owner: str, full: str, 
         labels=labels,
         volumes=volumes,
         group_add=[str(sock_gid)],
+        extra_hosts=host_alias(dk),
         **limits,
     )
     start.new_volumes = []                         # complete: worth keeping whatever happens now
@@ -652,6 +656,18 @@ def start_runner(dk: docker.DockerClient, sock_gid: int, owner: str, full: str, 
         start.at("connecting to the caching proxy")
         route_via_gateway(dk, runner, proxy)
     return runner
+
+
+def host_alias(dk: docker.DockerClient) -> dict:
+    """host.docker.internal for the runner: how a job reaches the ports of containers it
+    started (Testcontainers, docker run -p). Docker Desktop has that name built in; Docker
+    Engine on Linux only with this mapping to the bridge's gateway."""
+    try:
+        desktop = "docker desktop" in str((dk.info() or {}).get("OperatingSystem") or "").lower()
+    except Exception as e:
+        log.debug("docker info: %s", e)
+        desktop = False
+    return {} if desktop else {"host.docker.internal": "host-gateway"}
 
 
 def image_ref(name: str) -> str:
@@ -786,6 +802,12 @@ def _norm_paused(v):
     raise ValueError("Paused must be true or false.")
 
 
+def _norm_external(v):
+    if isinstance(v, bool):
+        return v
+    raise ValueError("Access from other computers must be true or false.")
+
+
 MAX_IMAGE_RULES = 100
 
 
@@ -817,6 +839,7 @@ RUNTIME_SETTINGS = {
     "runner_memory": (lambda: RUNNER_MEMORY, _norm_memory),
     "runner_cpus": (lambda: RUNNER_CPUS, _norm_cpus),
     "image_rules": (lambda: [], _norm_image_rules),
+    "external_access": (lambda: DASHBOARD_EXTERNAL, _norm_external),
 }
 
 
@@ -920,15 +943,25 @@ def update_settings(actor: str, changes: dict) -> tuple[int, dict]:
         what = "paused new jobs" if pause else "resumed new jobs"
         log.warning("settings: %s %s", actor, what)
         add_event("info", "dashboard", f"{actor} {what}")
+    ext = "unchanged"
+    if "external_access" in clean:
+        ext = clean.pop("external_access")
+        ext = DASHBOARD_EXTERNAL if ext is None else ext
+        what = f"turned {'on' if ext else 'off'} dashboard access from other computers"
+        log.warning("settings: %s %s", actor, what)
+        add_event("warning", "dashboard", f"{actor} {what}")
     if clean:
         what = ", ".join(f"{k}={show(k, v)}" for k, v in clean.items())
         log.warning("settings: %s set %s", actor, what)
         add_event("info", "dashboard", f"{actor} changed runner settings: {what}")
-    if not clean:
+    if clean:
+        message = "Saved. This applies to runners started from now on."
+    elif ext != "unchanged":
+        message = ("Saved. Other computers can open the dashboard." if ext else
+                   "Saved. Only this machine can open the dashboard now (or an SSH tunnel to it).")
+    else:
         message = ("Paused: no new jobs are taken. Running jobs finish normally." if pause
                    else "Resumed: queued jobs will be picked up.")
-    else:
-        message = "Saved. This applies to runners started from now on."
     return 200, dict(runner_settings(), paused=paused(), message=message)
 
 
@@ -1160,15 +1193,18 @@ class Agents:
         self._cfg: tuple = (None, {})
 
     def config(self) -> dict[str, dict]:
-        """AGENTS_FILE, read again only when it changes (CLI or dashboard edits apply at once)."""
+        """AGENTS_FILE, read again only when it changes (CLI or dashboard edits apply at once).
+        Changed means another file (save_agents_config replaces it, so a new inode), size or
+        time: two saves can share a time stamp, whose steps are milliseconds or coarser."""
         path = self.path or AGENTS_FILE
         try:
-            mtime = path.stat().st_mtime_ns
+            st = path.stat()
+            stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
         except OSError:
-            mtime = None
+            stamp = None
         with self.lock:
-            if mtime != self._cfg[0]:
-                self._cfg = (mtime, load_agents_config(path) if mtime is not None else {})
+            if stamp != self._cfg[0]:
+                self._cfg = (stamp, load_agents_config(path) if stamp is not None else {})
             return self._cfg[1]
 
     def _host(self, hid: str) -> RemoteHost:
@@ -2761,25 +2797,49 @@ def write_users(path: Path, users: dict[str, dict]) -> None:
 
 
 def seed_default_owner() -> bool:
-    """First start: with no users at all, create the default owner (DASHBOARD_DEFAULT_OWNER /
-    DASHBOARD_DEFAULT_PASSWORD), who must choose a new password at first sign-in."""
+    """Every start: the default owner (DASHBOARD_DEFAULT_OWNER, "admin") always exists and is an
+    owner. If it is missing, it is created with DASHBOARD_DEFAULT_PASSWORD, which must be
+    changed at the first sign-in. An existing one keeps its password. True if anything changed."""
+    name, password = DASHBOARD_DEFAULT_OWNER, DASHBOARD_DEFAULT_PASSWORD
+    if not USERNAME_RE.fullmatch(name) or not password:
+        log.error("dashboard: DASHBOARD_DEFAULT_OWNER / DASHBOARD_DEFAULT_PASSWORD invalid; "
+                  "no default owner created")
+        return False
     with USERS_LOCK:
-        if load_users():
+        users = load_users()
+        u = users.get(name)
+        if u and u["role"] == "owner":
             return False
-        name, password = DASHBOARD_DEFAULT_OWNER, DASHBOARD_DEFAULT_PASSWORD
-        if not USERNAME_RE.fullmatch(name) or not password:
-            log.error("dashboard: DASHBOARD_DEFAULT_OWNER / DASHBOARD_DEFAULT_PASSWORD invalid; "
-                      "no default owner created")
-            return False
+        created = u is None
+        if created:
+            users[name] = new_user(hash_password(password), "owner", must_change=True)
+        else:
+            u["role"] = "owner"
         try:
-            write_users(DASHBOARD_USERS_FILE, {name: new_user(hash_password(password), "owner", must_change=True)})
+            write_users(DASHBOARD_USERS_FILE, users)
         except OSError as e:
-            log.error("dashboard: can't create the default owner in %s: %s", DASHBOARD_USERS_FILE, e)
+            log.error("dashboard: can't set up the default owner in %s: %s", DASHBOARD_USERS_FILE, e)
             return False
-    log.warning("dashboard: created the default owner %r with the default password. Sign in at "
-                "http://localhost:%d now and choose a new password.", name, DASHBOARD_PORT)
-    add_event("warning", "dashboard", f"default owner {name} created; its password must be changed at first sign-in")
+    if created:
+        log.warning("dashboard: created the default owner %r with the default password. Sign in "
+                    "now and choose a new password.", name)
+        add_event("warning", "dashboard", f"default owner {name} created; its password must be changed at first sign-in")
+    else:
+        log.warning("dashboard: made the default owner %r an owner again", name)
+        add_event("warning", "dashboard", f"default owner {name} made an owner again")
     return True
+
+
+def default_owner_protected(name: str, action: str, role: str = "") -> str | None:
+    """Why this change to the default owner is refused, or None. It can't be removed or made a
+    normal user: it is always there, so the dashboard can always be managed."""
+    if name != DASHBOARD_DEFAULT_OWNER:
+        return None
+    if action == "remove":
+        return f"{name} is the default owner and can't be removed."
+    if action == "role" and role != "owner":
+        return f"{name} is the default owner and must stay an owner."
+    return None
 
 
 def owners(users: dict[str, dict]) -> list[str]:
@@ -3150,6 +3210,9 @@ def manage_user(actor: str, action: str, name: str, role: str = "user") -> tuple
             return f"added {name} ({role})"
         if name not in users:
             raise ActionError(404, f"No user {name}.")
+        refused = default_owner_protected(name, action, role)
+        if refused:
+            raise ActionError(409, refused)
         u = users[name]
         if action == "reset":
             if name == actor:
@@ -3183,11 +3246,67 @@ def manage_user(actor: str, action: str, name: str, role: str = "user") -> tuple
     return 200, out
 
 
+def dashboard_host_ok(host: str, extra: set[str]) -> bool:
+    """Whether a request's Host header is one the dashboard answers to: localhost or an IP
+    address (any port), or a name in DASHBOARD_ALLOWED_HOSTS. This blocks DNS rebinding: such
+    a page sends its own host name, never localhost or an IP address."""
+    import ipaddress
+    host = (host or "").strip().lower()
+    if not host:
+        return False
+    if host in extra:
+        return True
+    m = re.fullmatch(r"(\[[0-9a-f:.]+\]|[^:\[\]]+)(?::\d{1,5})?", host)
+    if not m:
+        return False
+    name = m.group(1)
+    if name == "localhost" or name in extra:
+        return True
+    try:
+        ipaddress.ip_address(name.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
+
+def dashboard_origin_ok(origin: str, extra: set[str]) -> bool:
+    """An Origin header (sent with POSTs) must name a host the dashboard answers to."""
+    m = re.fullmatch(r"https?://([^/]+)", (origin or "").strip().lower())
+    return bool(m) and dashboard_host_ok(m.group(1), extra)
+
+
+def container_gateway(route_file: str = "/proc/net/route") -> str:
+    """This container's default gateway: where Docker's port forwarding comes from when the
+    dashboard is opened on the machine itself (localhost), and where the machine's own
+    containers come from. Other computers keep their own address. Empty if unknown."""
+    try:
+        with open(route_file, encoding="ascii") as f:
+            for line in f.readlines()[1:]:
+                parts = line.split()
+                if len(parts) > 3 and parts[1] == "00000000" and int(parts[3], 16) & 2:
+                    return socket.inet_ntoa(int(parts[2], 16).to_bytes(4, "little"))
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def dashboard_client_local(addr: str, gateway: str) -> bool:
+    """A request from this machine (not another computer): loopback inside the container, or
+    the container's gateway."""
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or (bool(gateway) and str(ip) == gateway)
+
+
 def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
-    allowed_hosts = {f"localhost:{DASHBOARD_PORT}", f"127.0.0.1:{DASHBOARD_PORT}",
-                     "localhost", "127.0.0.1"}
-    allowed_hosts |= {h.strip() for h in os.environ.get("DASHBOARD_ALLOWED_HOSTS", "").split(",") if h.strip()}
-    allowed_origins = {f"{scheme}://{h}" for h in allowed_hosts for scheme in ("http", "https")}
+    extra_hosts = {h.strip().lower() for h in os.environ.get("DASHBOARD_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    gateway = container_gateway()
+    publish = os.environ.get("DASHBOARD_PUBLISH", "").strip() or "127.0.0.1"
     jwt_key = load_or_create_jwt_key()
     ttl = DASHBOARD_TOKEN_HOURS * 3600
     guard = LoginGuard()
@@ -3261,11 +3380,24 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                 return None
             return self.rfile.read(length)
 
+        def _local(self) -> bool:
+            return dashboard_client_local(self.client_address[0], gateway)
+
+        def _refused(self) -> str | None:
+            """Why this request is refused before anything else, or None."""
+            if not dashboard_host_ok(self.headers.get("Host") or "", extra_hosts):
+                return "forbidden host"
+            if not self._local() and not setting("external_access"):
+                return ("Access from other computers is turned off. Open the dashboard on the "
+                        "dispatcher's machine, or through an SSH tunnel to it.")
+            return None
+
         def do_POST(self):
-            if (self.headers.get("Host") or "").lower() not in allowed_hosts:
-                return self._json(403, {"message": "forbidden host"})
-            origin = (self.headers.get("Origin") or "").lower()
-            if origin and origin not in allowed_origins:
+            refused = self._refused()
+            if refused:
+                return self._json(403, {"message": refused})
+            origin = self.headers.get("Origin") or ""
+            if origin and not dashboard_origin_ok(origin, extra_hosts):
                 return self._json(403, {"message": "forbidden origin"})
             path = self.path.split("?", 1)[0]
             if path == "/login":
@@ -3312,7 +3444,7 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
                 if u["role"] != "owner":
                     return self._json(403, {"message": "Only owners can change settings."})
                 code, out = update_settings(user, body)
-                return self._json(code, out)
+                return self._json(code, dict(out, client_local=self._local()) if code == 200 else out)
             if path == "/api/hosts":
                 if u["role"] != "owner":
                     return self._json(403, {"message": "Only owners can change hosts."})
@@ -3351,8 +3483,9 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
 
         def do_GET(self):
             # Host check blocks DNS-rebinding pages from reading the API.
-            if (self.headers.get("Host") or "").lower() not in allowed_hosts:
-                return self._send(403, b"forbidden host", "text/plain")
+            refused = self._refused()
+            if refused:
+                return self._send(403, refused.encode(), "text/plain; charset=utf-8")
             path, _, query = self.path.partition("?")
             if path == "/healthz":  # no sign-in: used by the Docker health check
                 ok = wd.is_alive() and time.time() - d.snapshot.get("generated_at", 0) < POLL_SECONDS * 4 + 120
@@ -3391,7 +3524,7 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
             if path == "/api/settings":
                 if u["role"] != "owner" or u["must_change"]:
                     return self._json(403, {"message": "Only owners can change settings."})
-                return self._json(200, runner_settings())
+                return self._json(200, dict(runner_settings(), client_local=self._local()))
             if path in cache_paths and not u["must_change"]:
                 host = (parse_qs(query).get("host") or [""])[0].strip().lower()
                 rest = "&".join(part for part in query.split("&")
@@ -3406,7 +3539,11 @@ def serve_dashboard(d: "Dispatcher", wd: threading.Thread) -> None:
     srv = ThreadingHTTPServer(("0.0.0.0", DASHBOARD_PORT), Handler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, name="dashboard", daemon=True).start()
-    log.info("dashboard listening on port %d (published on 127.0.0.1 only)", DASHBOARD_PORT)
+    log.info("dashboard listening on port %d (published on %s, gateway %s)", DASHBOARD_PORT, publish,
+             gateway or "unknown")
+    if publish not in ("127.0.0.1", "localhost", "::1"):
+        log.warning("dashboard: published on %s: other computers %s open it (plain HTTP; owners "
+                    "switch this in the settings)", publish, "can" if setting("external_access") else "can't")
 
 
 def _ask_password() -> str | None:
@@ -3462,6 +3599,10 @@ def users_cli(cmd: str, args: list[str]) -> int:
             print(f"Added {user} ({role}). They must choose their own password at the first sign-in.")
         write_users(path, users)
     elif cmd == "remove-user":
+        refused = default_owner_protected(user, "remove")
+        if refused:
+            print(refused, file=sys.stderr)
+            return 1
         del users[user]
         write_users(path, users)
         print(f"Removed {user}; their browsers are signed out.")
@@ -3470,6 +3611,10 @@ def users_cli(cmd: str, args: list[str]) -> int:
         if role not in ROLES:
             print("Role must be owner or user.", file=sys.stderr)
             return 2
+        refused = default_owner_protected(user, "role", role)
+        if refused:
+            print(refused, file=sys.stderr)
+            return 1
         users[user]["role"] = role
         write_users(path, users)
         print(f"{user} is now {'an owner' if role == 'owner' else 'a user'}.")
@@ -3495,6 +3640,25 @@ def users_cli(cmd: str, args: list[str]) -> int:
 
 
 USER_COMMANDS = ("add-user", "remove-user", "set-role", "enable-totp", "disable-totp", "list-users")
+
+
+def external_access_cli(args: list[str]) -> int:
+    """external-access [on|off|default]: whether other computers may open the dashboard, as the
+    owners' switch in the dashboard settings. Without an argument, shows what is in force.
+    Use it to turn access back on after switching it off from another computer."""
+    arg = (args[0] if args else "").lower()
+    if arg in ("on", "off", "default"):
+        code, out = update_settings(DASHBOARD_DEFAULT_OWNER + " (command line)",
+                                    {"external_access": None if arg == "default" else arg == "on"})
+        if code != 200:
+            print(out.get("message", "failed"), file=sys.stderr)
+            return 1
+    elif arg:
+        print("Usage: external-access [on|off|default]", file=sys.stderr)
+        return 2
+    print(f"Access from other computers: {'on' if setting('external_access') else 'off'}"
+          f" (default from DASHBOARD_EXTERNAL: {'on' if DASHBOARD_EXTERNAL else 'off'})")
+    return 0
 
 
 def hosts_cli(cmd: str, args: list[str]) -> int:
@@ -3553,6 +3717,8 @@ def main() -> None:
         sys.exit(users_cli(sys.argv[1], sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] in HOST_COMMANDS:
         sys.exit(hosts_cli(sys.argv[1], sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "external-access":
+        sys.exit(external_access_cli(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "agent":
         private_rule_self_test()
         sys.exit(run_agent())

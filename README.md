@@ -144,8 +144,8 @@ doesn't say who stopped it, and containers the job started itself keep running.
 For a clean "Canceled by you" record, use GitHub's **Cancel workflow** button
 (the "open ↗" link) instead. Kills are listed under Security events.
 
-Users can otherwise only look; owners can also change settings and manage hosts. It's
-published on `127.0.0.1` only. Every action also needs a per-session token that only the dashboard page
+Users can otherwise only look; owners can also change settings and manage hosts. Whether
+other computers can open it is a setting (see "Reaching it from elsewhere" below). Every action also needs a per-session token that only the dashboard page
 itself can read, plus a same-origin check, so other websites open in your
 browser can't trigger it. Requests with any other `Host`
 header are rejected. It reuses the dispatcher's polling, so it costs no extra
@@ -158,13 +158,16 @@ Every page except `/healthz` (used by Docker's health check) needs a username
 and password, plus a 6-digit authenticator code for users who turned on
 two-factor sign-in (TOTP).
 
-**First start: default owner.** When there are no users, the dispatcher creates
-an **owner** called `admin` with the password `admin`. You can change both
-before the first start with `DASHBOARD_DEFAULT_OWNER` and
+**Default owner.** There is always an **owner** called `admin`. If it is missing at
+startup, the dispatcher creates it with the password `admin`, and if it was made a
+normal user, it becomes an owner again; an existing one keeps its password. It can't be
+removed or made a normal user, in the dashboard or with the commands, so the dashboard
+can always be managed. A forgotten password is reset with `add-user admin`. You can change
+the name and first password with `DASHBOARD_DEFAULT_OWNER` and
 `DASHBOARD_DEFAULT_PASSWORD` in `.env`. Sign in at http://localhost:8080 right
 away: you must choose a new password (at least 8 characters) before anything
-else works. Until you do, anyone who can open the dashboard on this PC can
-take the account, so do it first.
+else works. Until you do, anyone who can open the dashboard can take the account,
+so do it first.
 
 **Everyone changes their first password.** Every new user starts with a
 temporary password and must choose their own at the first sign-in. That covers
@@ -232,10 +235,37 @@ Swap `list-users` for:
   for a user.
 - `remove-user <name>`: delete a user.
 
-**Reaching it from elsewhere.** The dashboard is plain HTTP on `127.0.0.1`. If
-you put it behind an HTTPS proxy, set `DASHBOARD_ALLOWED_HOSTS` to the proxy's
-host name and `DASHBOARD_COOKIE_SECURE=true`. Change the default owner's
-password before you expose it.
+**Reaching it from elsewhere.** On **Linux**, `deploy.sh` publishes the dashboard for
+other computers too (it adds `DASHBOARD_PUBLISH=0.0.0.0` to `.env` when the line is
+missing), so whoever installs it opens `http://<machine's address>:8080` from their own
+computer; `deploy.sh` prints the address. On **Windows**, it is on `127.0.0.1` only unless you set
+`DASHBOARD_PUBLISH` yourself.
+
+Owners switch access from other computers on and off in the dashboard (**settings** >
+*Allow opening the dashboard from other computers*), without a restart. When it is off,
+requests from other computers get a 403, and only the machine itself (or an SSH tunnel to
+it) can open the dashboard. If you switch it off from another computer, turn it back on
+on the machine with:
+
+```
+docker compose exec dispatcher python /app/dispatcher.py external-access on
+```
+
+`DASHBOARD_EXTERNAL=false` in `.env` makes off the default. `DASHBOARD_PUBLISH=127.0.0.1`
+doesn't publish the port for other computers at all, whatever the switch says. The check
+uses the address a request comes from: Docker forwards connections from other computers
+with their own address, and connections on the machine from its gateway. Containers on the
+machine count as the machine; jobs can already use the Docker socket, so that gives them
+nothing more.
+
+The dashboard answers to `localhost` and IP addresses. For a host name such as
+`http://opi1:8080`, add `opi1:8080` (or `opi1` for any port) to `DASHBOARD_ALLOWED_HOSTS`.
+
+Over plain HTTP, passwords and the sign-in cookie cross the network unencrypted, so only
+allow it on a network you trust, and change the default owner's password first: until
+then, anyone there can take the account. For more than that, put the dashboard behind an
+HTTPS proxy: set `DASHBOARD_ALLOWED_HOSTS` to the proxy's host name and
+`DASHBOARD_COOKIE_SECURE=true`.
 
 Force kills and user changes are logged with the username that made them.
 
@@ -348,6 +378,11 @@ too, which makes the image a good deal smaller.
 
 It still has far fewer tools preinstalled than `ubuntu-latest`, so use
 `actions/setup-*` actions or run steps inside Docker images.
+
+A job reaches the ports of containers it starts itself (`docker run -p`, Testcontainers) at
+`host.docker.internal`, on every host. Docker Desktop has that name built in; on Docker Engine
+(Linux), the agent maps it to the bridge's gateway when it starts the runner. The name goes
+around the caching proxy. For Testcontainers, set `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal`.
 
 ### Runner images
 
@@ -639,9 +674,10 @@ What the watchdog can and can't do:
 - Leave *"Run workflows from fork pull requests"* **off** in private repos.
 - Job-level `container:` / `services:` may not work with the host-socket
   approach (path mapping). Plain `docker build` / `docker run` steps work.
-- The dashboard needs a sign-in (see [Dashboard sign-in](#dashboard-sign-in)) and is
-  bound to `127.0.0.1`. Don't change the port mapping to `0.0.0.0`. To reach it
-  from elsewhere, use an HTTPS proxy, and change the default owner's password first.
+- The dashboard needs a sign-in (see [Dashboard sign-in](#dashboard-sign-in)). On Linux
+  other computers can open it by default, over plain HTTP: change the default owner's
+  password first, and switch that off in the settings on a network you don't trust (see
+  "Reaching it from elsewhere").
 
 ## Troubleshooting
 
@@ -650,7 +686,11 @@ What the watchdog can and can't do:
 | `runner image gh-runner:latest not found` | `docker compose build runner-image` |
 | Job stays queued | It needs the `local-docker` label, the repo must be private, and that owner needs a token file. Check the dashboard and dispatcher logs. |
 | `403` when registering runner | The token lacks Administration: write, or the org blocks repo-level runners / hasn't approved the token. |
-| Host "needs update" | It runs another version than the dispatcher. Update both to the same version and deploy. |
+| Host "needs update", or "Host opi1 runs another version of this software. Update it." | The host's agent runs other code than the dispatcher. It still gets jobs; the warning only says so. Often this follows a restart of only the dispatcher: the agent shares its image, but keeps running the old code until it is restarted too. Restart it when the host is idle, without stopping jobs: see [Updating](docs/multi-machine-setup.md#3-updating). |
+| `java.net.UnknownHostException: host.docker.internal`, or Testcontainers "Could not connect to Ryuk" | The runner was started by an agent older than this fix, on Docker Engine (Linux). Update the host's agent. Check inside a job with `getent hosts host.docker.internal`. |
+| Dashboard doesn't start: port 8080 is in use | Something else on the machine uses the port (Dozzle does, for example). Set `DASHBOARD_PORT`, such as `8090`, and deploy again. |
+| "Access from other computers is turned off" | An owner switched off dashboard access from other computers. Open it on the dispatcher's machine or through an SSH tunnel, or run `docker compose exec dispatcher python /app/dispatcher.py external-access on` there. |
+| Forgot the `admin` password | `docker compose exec dispatcher python /app/dispatcher.py add-user admin` sets a new one, which must be changed at the next sign-in. |
 | "wrong processor" | The host is ARM64 and `RUNNER_LABELS` says `x64`, or the other way round. |
 | Rate limited | Raise `POLL_SECONDS`; unchanged polls use ETags and don't count against the limit. |
 | `permission denied` on docker.sock inside a job | The socket's group changed: restart the agent (it reads the gid at startup). |

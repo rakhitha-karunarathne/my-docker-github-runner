@@ -44,6 +44,10 @@ set "RIMAGES="
 set "BASE="
 for /f "usebackq tokens=1,* delims==" %%a in (`findstr /b /c:"COMPOSE_PROFILES=" ".env"`) do set "PROFILES=%%b"
 for /f "usebackq tokens=1,* delims==" %%a in (`findstr /b /c:"DASHBOARD_PORT=" ".env"`) do set "PORT=%%b"
+set "DHOST=localhost"
+for /f "usebackq tokens=1,* delims==" %%a in (`findstr /b /c:"DASHBOARD_PUBLISH=" ".env"`) do set "DHOST=%%b"
+if "%DHOST%"=="127.0.0.1" set "DHOST=localhost"
+if "%DHOST%"=="0.0.0.0" set "DHOST=localhost"
 for /f "usebackq tokens=1,* delims==" %%a in (`findstr /b /c:"DISPATCHER_URL=" ".env"`) do set "URL=%%b"
 for /f "usebackq tokens=1,* delims==" %%a in (`findstr /b /c:"HOST_NAME=" ".env"`) do set "NAME=%%b"
 for /f "usebackq tokens=1,* delims==" %%a in (`findstr /b /c:"RUNNER_IMAGES=" ".env"`) do set "RIMAGES=%%b"
@@ -143,7 +147,7 @@ goto :wait_sync
 :up
 docker compose ps
 echo.
-if defined DISPATCHER echo [deploy] Done. Dashboard: http://localhost:%PORT%
+if defined DISPATCHER echo [deploy] Done. Dashboard: http://%DHOST%:%PORT%
 if not defined DISPATCHER echo [deploy] Done. This host shows as online in the dispatcher's dashboard.
 exit /b 0
 

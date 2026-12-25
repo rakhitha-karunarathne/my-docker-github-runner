@@ -355,6 +355,20 @@ class StartRunner(unittest.TestCase):
         self.assertEqual((kwargs["labels"][D.L_RUNNER_ID], kwargs["labels"][D.L_REPO]), ("42", "o/r"))
         self.assertEqual(kwargs["mem_limit"], "4g")
 
+    def test_host_docker_internal_on_docker_engine_only(self):
+        dk = self.docker()
+        dk.info.return_value = {"OperatingSystem": "Ubuntu 24.04.5 LTS"}
+        self.start(dk)
+        self.assertEqual(dk.containers.create.call_args.kwargs["extra_hosts"],
+                         {"host.docker.internal": "host-gateway"})
+        dk.info.return_value = {"OperatingSystem": "Docker Desktop"}   # has the name built in
+        self.start(dk)
+        self.assertEqual(dk.containers.create.call_args.kwargs["extra_hosts"], {})
+        dk.info.side_effect = RuntimeError("no info")
+        self.start(dk)
+        self.assertEqual(dk.containers.create.call_args.kwargs["extra_hosts"],
+                         {"host.docker.internal": "host-gateway"})
+
     def _spawn_with(self, containers):
         dk = self.docker(containers)
         self.start(dk)
@@ -693,6 +707,15 @@ class UsersFile(TempUsers):
         self.assertEqual(self.run_cli("remove-user", "alice"), 1)
         self.assertEqual(self.run_cli("add-user", "bad name", passwords=[PASSWORD, PASSWORD]), 2)
 
+    def test_cli_keeps_the_default_owner(self):
+        self.assertEqual(self.run_cli("add-user", "admin", passwords=[PASSWORD, PASSWORD]), 0)
+        self.assertEqual(self.run_cli("remove-user", "admin"), 1)
+        self.assertEqual(self.run_cli("set-role", "admin", "user"), 1)
+        self.assertEqual(D.load_users(self.path)["admin"]["role"], "owner")
+        # a forgotten password is reset with add-user, as for anyone
+        self.assertEqual(self.run_cli("add-user", "admin", passwords=["another long pass"] * 2), 0)
+        self.assertTrue(D.verify_password("another long pass", D.load_users(self.path)["admin"]["hash"]))
+
     def test_cli_enable_totp_gives_up_after_wrong_codes(self):
         self.run_cli("add-user", "alice", passwords=[PASSWORD, PASSWORD])
         self.assertEqual(self.run_cli("enable-totp", "alice", inputs=["000000"] * 3), 1)
@@ -705,13 +728,33 @@ class DefaultOwner(TempUsers):
         u = D.load_users(self.path)["admin"]
         self.assertTrue(D.verify_password("admin", u["hash"]))
         self.assertEqual((u["role"], u["must_change"]), ("owner", True))
-        self.assertFalse(D.seed_default_owner())   # never again while users exist
+        self.assertFalse(D.seed_default_owner())   # nothing to do while it exists
         self.assertEqual(list(D.load_users(self.path)), ["admin"])
 
-    def test_not_seeded_over_existing_users(self):
-        self.users(alice="owner")
+    def test_added_next_to_existing_users(self):
+        self.users(alice="owner", bob="user")
+        self.assertTrue(D.seed_default_owner())
+        users = D.load_users(self.path)
+        self.assertEqual(sorted(users), ["admin", "alice", "bob"])
+        self.assertEqual((users["admin"]["role"], users["admin"]["must_change"]), ("owner", True))
+        self.assertTrue(D.verify_password(PASSWORD, users["alice"]["hash"]))   # others untouched
+
+    def test_existing_one_keeps_its_password_and_becomes_owner_again(self):
+        self.users(admin="user")
+        self.assertTrue(D.seed_default_owner())
+        u = D.load_users(self.path)["admin"]
+        self.assertEqual((u["role"], u["must_change"]), ("owner", False))
+        self.assertTrue(D.verify_password(PASSWORD, u["hash"]))
         self.assertFalse(D.seed_default_owner())
-        self.assertNotIn("admin", D.load_users(self.path))
+
+    def test_cannot_be_removed_or_made_a_user(self):
+        self.users(admin="owner", alice="owner")
+        self.assertEqual(D.manage_user("alice", "remove", "admin")[0], 409)
+        self.assertEqual(D.manage_user("alice", "role", "admin", "user")[0], 409)
+        self.assertEqual(D.manage_user("alice", "role", "admin", "owner")[0], 200)
+        self.assertEqual(D.manage_user("alice", "totp_off", "admin")[0], 200)
+        self.assertEqual(D.manage_user("admin", "remove", "alice")[0], 200)   # others still can be
+        self.assertEqual(D.load_users(self.path)["admin"]["role"], "owner")
 
     def test_name_and_password_configurable(self):
         with mock.patch.object(D, "DASHBOARD_DEFAULT_OWNER", "root"), \
@@ -943,6 +986,23 @@ class RuntimeSettings(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
+    def test_external_access_switch(self):
+        self.assertTrue(D.setting("external_access"))                # DASHBOARD_EXTERNAL default: on
+        code, out = D.update_settings("alice", {"external_access": False})
+        self.assertEqual(code, 200, out)
+        self.assertIn("Only this machine", out["message"])
+        self.assertFalse(D.setting("external_access"))
+        self.assertEqual(D.update_settings("alice", {"external_access": "no"})[0], 400)
+        with mock.patch.object(D, "DASHBOARD_EXTERNAL", False):
+            self.assertEqual(D.update_settings("alice", {"external_access": None})[0], 200)
+            self.assertFalse(D.setting("external_access"))
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(D.external_access_cli(["on"]), 0)
+            self.assertIn("on", out.getvalue())
+        self.assertTrue(D.setting("external_access"))
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(D.external_access_cli(["maybe"]), 2)
+
     def test_environment_values_are_the_defaults(self):
         self.assertEqual((D.setting("runner_memory"), D.setting("runner_cpus")), ("4g", ""))
         self.assertEqual(D.runner_limits(), {"mem_limit": "4g"})
@@ -1024,6 +1084,46 @@ class RuntimeSettings(unittest.TestCase):
         self.assertEqual(self._reap_one(age=120, busy=False), (True, [("o/r", "42")]))
         self.assertEqual(self._reap_one(age=120, busy=True), (False, []))    # running jobs finish
         self.assertEqual(self._reap_one(age=10, busy=False), (False, []))    # just started: grace period
+
+
+class DashboardAccess(unittest.TestCase):
+    def test_hosts_localhost_and_ip_addresses_with_any_port(self):
+        for host in ("localhost", "localhost:8081", "127.0.0.1:8090", "172.20.1.101:8090",
+                     "172.20.1.101", "[::1]:8090", "[fd00::1]", "LOCALHOST:8080"):
+            self.assertTrue(D.dashboard_host_ok(host, set()), host)
+
+    def test_hosts_names_only_when_allowed(self):
+        for host in ("evil.example", "evil.example:8090", "opi1:8090", "", "172.20.1.101.evil.example",
+                     "localhost.evil.example", "[evil]", "a:b:c"):
+            self.assertFalse(D.dashboard_host_ok(host, set()), host)
+        self.assertTrue(D.dashboard_host_ok("opi1:8090", {"opi1:8090"}))
+        self.assertTrue(D.dashboard_host_ok("opi1:9999", {"opi1"}))        # a name without port: any port
+        self.assertFalse(D.dashboard_host_ok("opi1:9999", {"opi1:8090"}))
+
+    def test_origins(self):
+        self.assertTrue(D.dashboard_origin_ok("http://172.20.1.101:8090", set()))
+        self.assertTrue(D.dashboard_origin_ok("https://opi1", {"opi1"}))
+        for origin in ("https://evil.example", "null", "ftp://127.0.0.1", "http://127.0.0.1:8090/x"):
+            self.assertFalse(D.dashboard_origin_ok(origin, set()), origin)
+
+    def test_container_gateway(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".route", delete=False) as f:
+            f.write("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+                    "eth0\t0002C90A\t00000000\t0001\t0\t0\t0\t00FFFFFF\n"
+                    "eth0\t00000000\t0102C90A\t0003\t0\t0\t0\t00000000\n")
+        try:
+            self.assertEqual(D.container_gateway(f.name), "10.201.2.1")
+        finally:
+            Path(f.name).unlink()
+        self.assertEqual(D.container_gateway("/nonexistent/route"), "")
+
+    def test_local_clients(self):
+        gw = "10.201.2.1"
+        for addr in ("127.0.0.1", "::1", gw, "::ffff:10.201.2.1"):
+            self.assertTrue(D.dashboard_client_local(addr, gw), addr)
+        for addr in ("172.20.1.154", "10.201.2.5", "", "nonsense"):
+            self.assertFalse(D.dashboard_client_local(addr, gw), addr)
+        self.assertFalse(D.dashboard_client_local("10.201.2.1", ""))      # gateway unknown
 
 
 class Dashboard(unittest.TestCase):
@@ -1167,6 +1267,26 @@ class Dashboard(unittest.TestCase):
     def test_login_rejects_foreign_origin_and_host(self):
         self.assertEqual(self.login("admin", PASSWORD, origin="https://evil.example")[0], 403)
         self.assertEqual(self.req("POST", "/login", b"username=admin", host="evil.example")[0], 403)
+
+    def test_opened_by_ip_address_and_through_a_tunnel(self):
+        self.assertEqual(self.get("/api/status", host="172.20.1.101:8090")[0], 200)
+        self.assertEqual(self.get("/api/status", host="localhost:8081")[0], 200)   # ssh -L 8081:...
+        self.assertEqual(self.login("bob", PASSWORD, origin="http://172.20.1.101:8090")[0], 303)
+
+    def test_other_computers_are_refused_while_access_is_off(self):
+        self.assertTrue(self.status()["repos"])
+        try:
+            self.assertEqual(D.update_settings("admin", {"external_access": False})[0], 200)
+            self.assertEqual(self.get("/api/status")[0], 200)           # this machine still can
+            with mock.patch.object(D, "dashboard_client_local", return_value=False):
+                code, body, _ = self.get("/api/status")
+                self.assertEqual(code, 403)
+                self.assertIn(b"turned off", body)
+                self.assertEqual(self.login("admin", PASSWORD)[0], 403)
+                D.update_settings("admin", {"external_access": True})
+                self.assertEqual(self.get("/api/status")[0], 200)
+        finally:
+            D.update_settings("admin", {"external_access": None})
 
     def test_logout_clears_cookie(self):
         cookie = self.login_cookie("admin", PASSWORD)

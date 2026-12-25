@@ -38,6 +38,14 @@ export COMPOSE_PROFILES="$profiles"
 has() { case ",${profiles// /}," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 has dispatcher || has agent || fail "COMPOSE_PROFILES in .env must be dispatcher,agent or agent or dispatcher."
 
+# The dashboard can be opened from other computers by default, so that whoever installs
+# this reaches it. Owners can switch that off in the dashboard settings; with
+# DASHBOARD_PUBLISH=127.0.0.1 the port isn't published for other computers at all.
+if has dispatcher && ! grep -q '^DASHBOARD_PUBLISH=' .env; then
+  printf '\n# Dashboard for other computers too (added by deploy.sh); owners can switch it off\nDASHBOARD_PUBLISH=0.0.0.0\n' >> .env
+  say "Added DASHBOARD_PUBLISH=0.0.0.0 to .env: other computers can open the dashboard"
+fi
+
 mkdir -p secrets/tokens secrets/dashboard secrets/agent
 if has dispatcher; then
   ls secrets/tokens/*.txt >/dev/null 2>&1 ||
@@ -105,8 +113,17 @@ fi
 docker compose ps
 echo
 if has dispatcher; then
-  say "Done. Dashboard: http://localhost:$port (on this machine only; from another one:"
-  say "ssh -L 8081:localhost:$port $(id -un)@$(hostname), then http://localhost:8081)"
+  case "$(setting DASHBOARD_PUBLISH)" in
+    ""|127.0.0.1|localhost|::1)
+      say "Done. Dashboard: http://localhost:$port (on this machine only; from another one:"
+      say "ssh -L 8081:localhost:$port $(id -un)@$(hostname), then http://localhost:8081)" ;;
+    0.0.0.0|::)
+      # This machine's address on the network of its default route
+      ip="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
+      say "Done. Dashboard: http://${ip:-<this machine>}:$port (and http://localhost:$port here)" ;;
+    *) say "Done. Dashboard: http://$(setting DASHBOARD_PUBLISH):$port" ;;
+  esac
+  say "Owners can switch access from other computers off in the dashboard settings."
 else
   say "Done. This host shows as online in the dispatcher's dashboard."
 fi
