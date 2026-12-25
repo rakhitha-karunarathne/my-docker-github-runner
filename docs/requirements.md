@@ -151,7 +151,7 @@ never be able to run code on the machine.
 - **Repos where the owner is only a collaborator:** they can't register runners there, so these repos aren't served.
 - **Public repositories:** never served, by design.
 - **Webhooks:** not used, so a job in a quiet repo can wait up to `IDLE_POLL_SECONDS` for a runner.
-- **Containers a job starts itself** (`docker run -d`, compose) aren't killed by force kill or the watchdog.
+- **Containers a job starts itself** (`docker run -d`, compose) are removed by the agent after their runner is gone, not by the kill itself. Those made without the `docker` command (buildx, programs that use the Docker API) aren't recognized.
 - **Job-level `container:` / `services:`** may not work with the host-socket approach.
 - **Signing out** removes the token only in that browser. A copied token stays valid until it expires. Deleting `jwt.key` and restarting ends everyone's sign-ins.
 - **One dashboard per dispatcher:** sign-in lockout and TOTP replay counters are in memory, and the users file is local. Runners can run on several Docker hosts through agents ([multi-machine-setup.md](multi-machine-setup.md)), but a dispatcher has no standby. Hosts of one dispatcher all serve the same labels.

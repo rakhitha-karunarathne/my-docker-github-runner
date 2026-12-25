@@ -224,6 +224,11 @@ L_REPO = "gh-dispatcher.repo"
 L_RUNNER_ID = "gh-dispatcher.runner-id"
 L_CREATED = "gh-dispatcher.created"
 L_CACHE_SLOT = "gh-dispatcher.cache-slot"
+# On what a job made with `docker`: its runner's short container id (runner/docker-label.sh)
+L_JOB_OF = "gh-dispatcher.job-of"
+L_COMPOSE_DIR = "com.docker.compose.project.working_dir"
+L_COMPOSE_PROJECT = "com.docker.compose.project"
+JOB_WORK_DIR = "/home/runner/_work"
 
 log = logging.getLogger("dispatcher")
 
@@ -2090,6 +2095,75 @@ def run_start(dk, sock_gid: int, start: RunnerStart, jit: str, limits: dict, sta
         own.close()
 
 
+def job_leftovers(dk) -> tuple[list[dict], set[str]]:
+    """Containers that jobs made and whose runner is gone (as Docker lists them), and the ids of
+    the runners still there. A container belongs to the runner in its L_JOB_OF label. Compose
+    doesn't set that, but its project folder is in a runner's work folder; such a container is
+    left over once no runner is as old as it is."""
+    # The runners are listed last: one that made any of these is then in that list, or gone.
+    made = {c["Id"]: c for label in (L_JOB_OF, L_COMPOSE_DIR)
+            for c in dk.api.containers(all=True, filters={"label": label})}
+    runners = [c for c in dk.api.containers(all=True, filters={"label": L_APP})     # any dispatcher's
+               if c.get("State") not in ("exited", "dead")]
+    live = {c["Id"][:12] for c in runners}
+    oldest = min((c["Created"] for c in runners), default=float("inf"))
+    out = []
+    for c in made.values():
+        labels = c.get("Labels") or {}
+        folder = labels.get(L_COMPOSE_DIR) or ""
+        if L_APP in labels or labels.get(KEEP_LABEL) == "true":
+            continue
+        if L_JOB_OF in labels:
+            left = labels[L_JOB_OF] not in live
+        else:
+            left = (folder + "/").startswith(JOB_WORK_DIR + "/") and c["Created"] < oldest
+        if left:
+            out.append(c)
+    return out, live
+
+
+def clean_job_leftovers(dk) -> None:
+    """Remove what jobs left behind on this host: containers with their anonymous volumes, and
+    networks. Kept: containers labelled ldr.keep=true, and those with a restart policy of
+    "always" or "unless-stopped", which a job deployed to stay."""
+    try:
+        left, live = job_leftovers(dk)
+        projects = set()
+        for c in left:
+            name = (c.get("Names") or [c["Id"][:12]])[0].lstrip("/")
+            try:
+                box = dk.containers.get(c["Id"])
+                policy = ((box.attrs.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name")
+                if policy in ("always", "unless-stopped"):
+                    continue
+                box.remove(force=True, v=True)
+                log.info("removed container %s (%s), left behind by a job", name, c.get("Image", ""))
+                projects.add((c.get("Labels") or {}).get(L_COMPOSE_PROJECT))
+            except docker.errors.NotFound:
+                pass
+            except Exception as e:
+                log.warning("could not remove container %s, left behind by a job: %s", name, e)
+        networks = [n for n in dk.api.networks(filters={"label": L_JOB_OF})
+                    if n["Labels"][L_JOB_OF] not in live and n["Labels"].get(KEEP_LABEL) != "true"]
+        for p in projects - {None}:
+            mine = {"label": f"{L_COMPOSE_PROJECT}={p}"}
+            if not dk.api.containers(all=True, filters=mine):
+                networks += dk.api.networks(filters=mine)
+        for n in networks:
+            try:
+                # A stopped container that was kept still needs its network, and Docker would
+                # only refuse for running ones.
+                if not dk.api.containers(all=True, filters={"network": n["Id"]}):
+                    dk.api.remove_network(n["Id"])
+                    log.info("removed network %s, left behind by a job", n["Name"])
+            except docker.errors.NotFound:
+                pass
+            except Exception as e:
+                log.warning("could not remove network %s, left behind by a job: %s", n["Name"], e)
+    except Exception as e:
+        log.warning("looking for what jobs left behind: %s", e)
+
+
 def look_at_docker(dk, state: AgentState, now: float) -> dict:
     """Clean up runners that are done or unwanted, and describe the rest for the report."""
     containers = []
@@ -2109,6 +2183,7 @@ def look_at_docker(dk, state: AgentState, now: float) -> dict:
         else:
             containers.append(c)
     state.unwanted = {n: t for n, t in list(state.unwanted.items()) if now - t < 86400}
+    clean_job_leftovers(dk)
     try:
         dk.images.get(RUNNER_IMAGE)
         image = True

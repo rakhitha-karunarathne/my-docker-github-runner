@@ -66,6 +66,7 @@ RUN mkdir -p /home/runner/.gradle /home/runner/_work/_tool /home/runner/.cache \
 WORKDIR /home/runner
 # The agent's Docker clean-up keeps images with this label.
 LABEL ldr.keep=true
-# Last, so changing it doesn't rebuild the layers above.
+# Last, so changing them doesn't rebuild the layers above.
+COPY --chmod=755 docker-label.sh /usr/local/bin/docker
 COPY --chmod=755 entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
