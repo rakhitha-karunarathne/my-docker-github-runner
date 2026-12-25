@@ -28,11 +28,10 @@ older one has no `CLAIM_DELAY_SECONDS`, and ignores jobs with a job type label.
    docker info | grep -E 'Architecture|WARNING'
    ```
 
-4. Get this repository, in the same folder on every board. It is private, so use a GitHub deploy
-   key (read-only) or another sign-in that can read it:
+4. Get this repository, in the same folder on every board:
 
    ```
-   git clone git@github.com:<owner>/<this repository>.git ~/local-runner
+   git clone https://github.com/rakhitha-karunarathne/my-docker-github-runner.git ~/local-runner
    cd ~/local-runner
    ```
 
