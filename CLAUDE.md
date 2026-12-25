@@ -9,6 +9,11 @@ Local Docker-based GitHub Actions runner system for private repos: a Python disp
 
 This project has a knowledge graph at `graphify-out/` covering the code, the docs and how they relate.
 
+- **Use it in every session.** If the `graphify` command is missing, tell the user and install it: the
+  package is `graphifyy` (two y's), for example `uv tool install graphifyy` or
+  `python -m pip install graphifyy` (Python 3.11.5 to 3.14), then `graphify install` for the `/graphify` skill.
+- If `graphify-out/graph.json` is missing, as on a fresh clone, build it with `/graphify .` before
+  answering broader questions about the code. Until then, `graphify update .` gives a code-only graph for free.
 - When `graphify-out/graph.json` exists, start codebase questions (architecture, file relationships, "how does X work") with `graphify query "<question>"`, then read the source lines it points to. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for a single concept.
 - If the output says TRUNCATED, raise `--budget N` (default 2000 tokens) or narrow the question.
 - Read `graphify-out/GRAPH_REPORT.md` for broad architecture review.
