@@ -481,7 +481,8 @@ jobs:
       - run: ./gradlew connectedDebugAndroidTest
 ```
 
-`start-emulator` waits until Android is up, turns animations off, and leaves the emulator running
+`start-emulator` waits until Android and its home screen are up, turns off animations and the
+"isn't responding" dialogs (they would cover the app under test), and leaves the emulator running
 for the next steps. The emulator's log is `$RUNNER_TEMP/emulator-<api>.log`.
 
 To offer it on a host, add `android-emulator` to `RUNNER_IMAGES` in its `.env` and deploy.
