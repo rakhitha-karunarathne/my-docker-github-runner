@@ -370,7 +370,8 @@ that processor. Test workflow:
 To move existing CI over (local by default, with a `USE_GITHUB_RUNNER=true`
 fallback), give an AI coding agent one of the prompts in [prompts/](prompts/):
 `migrate-ci-to-local-runner.md` for one repo, or
-`migrate-workspace-ci-to-local-runner.md` for a folder of repos.
+`migrate-workspace-ci-to-local-runner.md` for a folder of repos. For a repo with an Android app,
+`use-android-images.md` covers builds and emulator tests.
 
 The runner image is GitHub's official `actions-runner` with docker, buildx and
 compose, plus a JDK 21 and the Android SDK (`ANDROID_HOME=/opt/android-sdk`,
@@ -406,6 +407,7 @@ runs-on: [self-hosted, local-docker, frontend]
 | `frontend` | the system libraries Chromium needs, for Playwright and similar |
 | `backend` | Maven, `gcc`, `g++`, `make` |
 | `android` | nothing, but only hosts that have the Android SDK should offer it |
+| `android-emulator` | an Android emulator with Android 10, 14, 15 and 16, for tests on a device; needs KVM, see [below](#android-emulator-tests) |
 
 **By repo:** in the dashboard, under **images**, owners choose an image for a repo's jobs of one
 type, or for its jobs without a type. The workflows don't change.
@@ -449,6 +451,57 @@ Two things would break it:
   runner may not start at all.
 - **Installing something into a cached folder** (`~/.gradle`, `~/.m2`, `~/.npm`, `~/.cache`,
   `~/_work/_tool`): the cache volume hides it. Install tools in a system folder such as `/usr/local`.
+
+**What an image can ask for** with labels in its Dockerfile, besides `ldr.skip-caches`:
+
+| Label | Its runners |
+|---|---|
+| `ldr.kvm="true"` | get `/dev/kvm`. Only hosts where KVM works offer the image |
+| `ldr.min-memory="8g"`, `ldr.min-cpus="4"` | get at least this much where runners are limited. Without a limit nothing changes |
+| `ldr.max-runners="1"` | run only this many at a time on one host. Other jobs still use the host's other slots |
+| `ldr.no-gateway="true"` | aren't routed through the caching proxy; tools still use it through the proxy variables |
+
+### Android emulator tests
+
+Jobs with the label `android-emulator` can boot an Android emulator. The image has Android 10
+(API 29), 14 (34), 15 (35) and 16 (36), each with a ready virtual device, so nothing is downloaded
+or set up per job:
+
+```yaml
+jobs:
+  device-tests:
+    runs-on: [self-hosted, local-docker, android-emulator]
+    strategy:
+      matrix: { api: [34, 35] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - run: start-emulator ${{ matrix.api }}
+      - run: ./gradlew connectedDebugAndroidTest
+```
+
+`start-emulator` waits until Android is up, turns animations off, and leaves the emulator running
+for the next steps. The emulator's log is `$RUNNER_TEMP/emulator-<api>.log`.
+
+To offer it on a host, add `android-emulator` to `RUNNER_IMAGES` in its `.env` and deploy.
+
+- **The host needs KVM**, so an x64 processor with virtualization turned on. On Docker Desktop that
+  works through WSL's nested virtualization (Windows 11). The agent loads the KVM module itself, also after a restart
+  of Docker, and checks that it works. Where it doesn't, the image isn't offered, and the
+  agent's log says why; it checks again every 10 minutes.
+- **The host needs a reasonably fast processor.** The agent checks that KVM works, not how fast it is.
+  Android boots in about a minute on a suitable host. On an old laptop it took over 5 minutes, and its
+  simulated SIM still wasn't ready a minute later. Leave `android-emulator` out of `RUNNER_IMAGES` on such a host.
+- **One at a time per host**, with at least 8 GB of memory and 4 CPUs, also if runners are limited
+  to less.
+- **Security:** `/dev/kvm` gives a job more of the host's kernel to attack. Jobs already have the
+  host's Docker socket, so this changes little, but run only code you trust.
+- Plain Android (no Google Play services). For those, set `EMULATOR_TARGET=google_apis` in
+  [images/android-emulator/Dockerfile](images/android-emulator/Dockerfile). For another version, add
+  a line `RUN add-android-device <api>` there. Each version is a layer of its own of about 2 GB.
+- The SDK isn't a cache volume here, so SDK packages that the image lacks are downloaded by every
+  job, usually from the caching proxy.
 
 ### Dockerfiles that jobs build
 

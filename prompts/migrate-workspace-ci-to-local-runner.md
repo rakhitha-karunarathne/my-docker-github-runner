@@ -46,7 +46,7 @@ different (git handling, approval, output), this prompt wins.
    - visibility (rule 1) and owner (rule 2)
    - working-tree state (rule 3), current branch, default branch
    - workflows: each job's current `runs-on`, and whether it uses `services:`,
-     `container:`, an Android emulator, or macOS/Windows
+     `container:`, an Android emulator (local only in the `android-emulator` image, rulebook section 3b), or macOS/Windows
    - **cross-repo links:** reusable workflows (`uses: owner/repo/.github/workflows/x.yml@ref`)
      and composite actions (`uses: owner/repo/path@ref`) pointing at other repos in
      this workspace

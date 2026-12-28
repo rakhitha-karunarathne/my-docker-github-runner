@@ -154,15 +154,21 @@ Add these setup steps **unconditionally**, not only for the local runner. They'r
   ```
   If the project needs NDK or CMake, install them with
   `sdkmanager "ndk;<ver>" "cmake;<ver>"` in a step.
-- **Must stay on GitHub-hosted:** anything that boots an **Android emulator**
-  (`reactivecircus/android-emulator-runner`, `connectedAndroidTest`,
-  instrumented or UI tests on an emulator). The local Docker host has **no KVM**,
-  so emulators can't run there. Keep those jobs on `ubuntu-latest`, marked
-  `# runner: github-hosted (Android emulator needs KVM)`. If one job mixes
-  build and emulator tests, split it into a local build/unit-test job and a
-  GitHub-hosted emulator job (pass the APKs with `actions/upload-artifact` /
-  `download-artifact`), unless that's too invasive, in which case keep the
-  whole job on GitHub and say why.
+- **Android emulator jobs** (`reactivecircus/android-emulator-runner`, `connectedAndroidTest`,
+  instrumented or UI tests on an emulator) run locally only in the **`android-emulator`** image
+  (section 6). **Ask me first whether it is built on my runners.** It has Android 10 (API 29), 14 (34),
+  15 (35) and 16 (36), x64, without Google Play services. A full example with both kinds of steps is in
+  `use-android-images.md`, next to this file; ask me for it if you can't read it.
+  - Locally, one step boots the emulator, and it stays up for the next steps:
+    `start-emulator 35`. It replaces `reactivecircus/android-emulator-runner`, and the step that
+    sets udev rules for KVM, which fails in the local container. Keep both for GitHub-hosted runs with
+    `if: runner.environment == 'github-hosted'`; the emulator action then runs its `script:`, and
+    the local steps get `if: runner.environment == 'self-hosted'`.
+  - Only one such job runs at a time per host. So if one job mixes a long build and emulator
+    tests, consider a build job (`android`) that passes the APKs with
+    `actions/upload-artifact` / `download-artifact`.
+  - Without that image, or if the tests need another Android version or Google Play services, keep
+    the job on `ubuntu-latest`, marked `# runner: github-hosted (Android emulator needs KVM)`.
 - **iOS / anything on `macos-*`:** stays on GitHub-hosted (the local runner is Linux).
 - **React Native / Flutter / Expo:** additionally use `actions/setup-node@v4`
   (plus the package manager), or `subosito/flutter-action@v2`; Android parts as above.
@@ -221,11 +227,12 @@ present, but replace an older version of it). Use this text exactly:
   runs-on: ${{ vars.USE_GITHUB_RUNNER == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","local-docker"]') }}
   ```
   One job type label may be added to the list: `frontend` (headless Chromium), `backend`
-  (Maven, C compiler) or `android` (every Android build). Ask the user first whether that
+  (Maven, C compiler), `android` (every Android build) or `android-emulator` (only tests on an
+  Android emulator: `start-emulator 29`, `34`, `35` or `36`, then the tests). Ask the user first whether that
   image is built on the runners; a job whose label has no image waits forever.
   Don't use a bare `ubuntu-latest` / `ubuntu-XX.04`.
 - Use a GitHub-hosted runner only if the user explicitly asks for one, or the job
-  needs macOS / Windows / ARM / GPU / an Android emulator (no KVM locally).
+  needs macOS / Windows / ARM / GPU / an Android emulator that the `android-emulator` image can't provide.
   Then mark the line with a trailing comment
   `# runner: github-hosted (<reason>)` so the policy check allows it.
 - Android builds and unit tests DO run locally, with `android` in `runs-on` (or `x64`, if that image isn't built): the Android SDK is preinstalled there
@@ -310,6 +317,7 @@ Use another image only where it saves real time.
 | `frontend` | the system libraries Chromium needs | jobs that run Playwright or another headless Chromium |
 | `backend` | Maven, `gcc`, `g++`, `make` | jobs that use `mvn` without a wrapper, or compile C code (cgo, native modules) |
 | `android` | nothing, but only runs where the Android SDK is | every Android build |
+| `android-emulator` | an emulator with Android 10, 14, 15 and 16, and KVM | tests on an emulator, and nothing else: one runs at a time per host |
 
 ```yaml
 runs-on: ${{ vars.USE_GITHUB_RUNNER == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","local-docker","frontend"]') }}
@@ -318,7 +326,7 @@ runs-on: ${{ vars.USE_GITHUB_RUNNER == 'true' && 'ubuntu-latest' || fromJSON('["
 - **Before you use a label, ask me whether that image is built on my runners** (the dashboard
   lists them under **images**). A job whose label has no image waits forever.
 - At most one of them per job. A plain Node, Gradle or Docker job needs none.
-- `android` replaces `x64` on Android jobs. Jobs building Docker images for x64 keep `x64`,
+- `android` or `android-emulator` replaces `x64` on Android jobs. Jobs building Docker images for x64 keep `x64`,
   which can be combined with a job type.
 - Keep the steps that install the same tools (`npx playwright install --with-deps chromium`,
   `apt-get install ...`). They finish quickly when everything is there, and the job still works on

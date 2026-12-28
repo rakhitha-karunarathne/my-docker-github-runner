@@ -75,6 +75,12 @@ if [ -n "${LDR_GATEWAY:-}" ]; then
 fi
 unset LDR_PROXY LDR_GATEWAY
 
+# Images that need KVM get the device (see ImageNeeds in dispatcher.py), but only root may open
+# it. This changes the container's own device file, not the host's.
+if [ -c /dev/kvm ]; then
+  sudo -n chmod 666 /dev/kvm || echo "could not open up /dev/kvm; emulators won't work" >&2
+fi
+
 cfg="$JIT_CONFIG"
 unset JIT_CONFIG   # don't leak it into job steps
 exec /home/runner/run.sh --jitconfig "$cfg"

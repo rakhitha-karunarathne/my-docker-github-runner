@@ -68,6 +68,12 @@ RUNNER_IMAGES = [n.strip().lower() for n in os.environ.get("RUNNER_IMAGES", "").
 RUNNER_IMAGES_PREFIX = os.environ.get("RUNNER_IMAGES_PREFIX", "gh-runner-")
 # On an image: cache volumes (CACHE_MOUNTS names, comma-separated) its jobs don't need.
 SKIP_CACHES_LABEL = "ldr.skip-caches"
+# On an image: what else its runners need, see ImageNeeds.
+KVM_LABEL, MIN_MEMORY_LABEL, MIN_CPUS_LABEL = "ldr.kvm", "ldr.min-memory", "ldr.min-cpus"
+MAX_RUNNERS_LABEL, NO_GATEWAY_LABEL = "ldr.max-runners", "ldr.no-gateway"
+KVM_DEVICE = "/dev/kvm"
+EMULATOR_IPV6 = "fd6c:6472::1"
+KVM_RETRY_SECONDS = 600     # a host without KVM is checked again this often
 REQUIRED_LABEL = os.environ.get("REQUIRED_LABEL", "local-docker").strip().lower()
 NAME_PREFIX = os.environ.get("RUNNER_NAME_PREFIX", "ldr")
 # Limit of this machine's own agent when it is first added; then set per host in the dashboard.
@@ -609,10 +615,11 @@ def start_runner(dk: docker.DockerClient, sock_gid: int, owner: str, full: str, 
     other starts may be under way."""
     start = start or RunnerStart(name, owner, full, str(runner_id))
     start.at("waiting for Docker")
-    image, skip = RUNNER_IMAGE, set()
+    image, needs = RUNNER_IMAGE, ImageNeeds({})
     if start.image:
         image = image_ref(start.image)
-        skip = set(((dk.images.get(image).labels or {}).get(SKIP_CACHES_LABEL) or "").split(","))
+        needs = ImageNeeds(dk.images.get(image).labels)
+        limits = needs.raise_limits(limits)
     labels = {L_APP: NAME_PREFIX, L_OWNER: owner, L_REPO: full,
               L_RUNNER_ID: str(runner_id), L_CREATED: str(time.time()), L_IMAGE: start.image}
     volumes = {DOCKER_SOCK: {"bind": DOCKER_SOCK, "mode": "rw"}}
@@ -622,7 +629,7 @@ def start_runner(dk: docker.DockerClient, sock_gid: int, owner: str, full: str, 
         labels[L_CACHE_SLOT] = str(slot)
         ours = []
         for vol, path in CACHE_MOUNTS.items():
-            if vol in skip:
+            if vol in needs.skip_caches:
                 continue
             # Downloads are shared by all images. The SDK comes from the image, so it isn't.
             own = f"{vol}-{start.image}" if start.image and vol == "android-sdk" else vol
@@ -638,6 +645,8 @@ def start_runner(dk: docker.DockerClient, sock_gid: int, owner: str, full: str, 
     if proxy:
         environment["LDR_PROXY"] = proxy["url"]
         volumes[CACHE_PROXY_CERT_VOLUME] = {"bind": CACHE_PROXY_CERT_DIR, "mode": "ro"}
+        if needs.no_gateway:
+            proxy["gateway"] = False
         if proxy["gateway"]:
             # The entrypoint waits for this route before the job starts.
             environment["LDR_GATEWAY"] = proxy["ip"]
@@ -652,11 +661,14 @@ def start_runner(dk: docker.DockerClient, sock_gid: int, owner: str, full: str, 
         volumes=volumes,
         group_add=[str(sock_gid)],
         extra_hosts=host_alias(dk),
+        **({"devices": [f"{KVM_DEVICE}:{KVM_DEVICE}:rwm"]} if needs.kvm else {}),
         **limits,
     )
     start.new_volumes = []                         # complete: worth keeping whatever happens now
     start.at("starting container")
     runner.start()
+    if needs.kvm:
+        connect_emulator_modem(dk, runner, image)
     if proxy and proxy["gateway"]:
         start.at("connecting to the caching proxy")
         route_via_gateway(dk, runner, proxy)
@@ -679,16 +691,101 @@ def image_ref(name: str) -> str:
     return f"{RUNNER_IMAGES_PREFIX}{name}:latest" if name else RUNNER_IMAGE
 
 
-def images_here(dk) -> dict[str, float]:
-    """RUNNER_IMAGES that are built on this host, and when."""
-    out = {}
+class ImageNeeds:
+    """What an image's labels ask for its runners. The images are built on this host from its
+    own images/ folder, so a job can't set these."""
+
+    def __init__(self, labels: dict | None):
+        get = lambda k: str((labels or {}).get(k) or "").strip()
+        self.skip_caches = {v.strip() for v in get(SKIP_CACHES_LABEL).split(",")}
+        self.kvm = get(KVM_LABEL).lower() == "true"                 # /dev/kvm, for the Android emulator
+        self.no_gateway = get(NO_GATEWAY_LABEL).lower() == "true"   # don't route web traffic to the proxy
+        self.min_memory = get(MIN_MEMORY_LABEL) if parse_memory(get(MIN_MEMORY_LABEL)) else ""
+        try:
+            self.min_cpus = int(float(_norm_cpus(get(MIN_CPUS_LABEL)) or 0) * 1e9)
+        except ValueError:
+            self.min_cpus = 0
+        n = get(MAX_RUNNERS_LABEL)
+        self.max_runners = int(n) if n.isdecimal() else 0           # at a time on one host; 0: no own limit
+
+    def raise_limits(self, limits: dict) -> dict:
+        """The limits for a runner, raised to what the image needs at least. No limit stays no limit."""
+        out = dict(limits)
+        if out.get("mem_limit") and self.min_memory and parse_memory(out["mem_limit"]) < parse_memory(self.min_memory):
+            out["mem_limit"] = self.min_memory
+        if out.get("nano_cpus") and out["nano_cpus"] < self.min_cpus:
+            # Docker refuses more CPUs than the host has
+            out["nano_cpus"] = max(out["nano_cpus"], min(self.min_cpus, int((os.cpu_count() or 1) * 1e9)))
+        return out
+
+
+def images_here(dk, kvm_ready=lambda ref: False) -> tuple[dict[str, float], dict[str, int]]:
+    """RUNNER_IMAGES that are built on this host and can run here: when each was built, and how
+    many runners of it may run at a time (only those with such a limit). `kvm_ready(image)`
+    says whether containers can use KVM."""
+    built, most = {}, {}
     for name in RUNNER_IMAGES:
         try:
-            t = (dk.images.get(image_ref(name)).attrs or {}).get("Created") or ""
-            out[name] = datetime.fromisoformat(t[:19] + "+00:00").timestamp() if t[:4] > "1970" else 0.0
+            image = dk.images.get(image_ref(name))
         except docker.errors.ImageNotFound:
-            pass
-    return out
+            continue
+        needs = ImageNeeds(image.labels)
+        if needs.kvm and not kvm_ready(image_ref(name)):
+            continue
+        t = (image.attrs or {}).get("Created") or ""
+        built[name] = datetime.fromisoformat(t[:19] + "+00:00").timestamp() if t[:4] > "1970" else 0.0
+        if needs.max_runners:
+            most[name] = needs.max_runners
+    return built, most
+
+
+def run_helper(dk, image: str, script: str, network_mode: str = "none", **kwargs) -> None:
+    """Run a short script as root in its own container, and always remove that: containers.run()
+    leaves it behind if it can't start, as without /dev/kvm. Raises if the script fails."""
+    c = dk.containers.create(image, entrypoint=["bash", "-c", script], user="root", network_mode=network_mode, **kwargs)
+    try:
+        c.start()
+        code = c.wait()["StatusCode"]
+        if code:
+            raise RuntimeError(f"exit code {code}: {c.logs().decode(errors='replace').strip()}")
+    finally:
+        c.remove(force=True, v=True)
+
+
+def connect_emulator_modem(dk, runner, image: str) -> None:
+    """The Android emulator reaches its simulated modem at ::1, but only finds that address if the
+    container has another IPv6 address too (getaddrinfo's AI_ADDRCONFIG). Otherwise Android has no
+    SIM and no mobile network. So give the runner a private one, on its loopback interface and
+    without a route. As in route_via_gateway, only the helper gets NET_ADMIN."""
+    try:
+        run_helper(dk, image, f"ip -6 addr add {EMULATOR_IPV6}/128 dev lo", network_mode=f"container:{runner.id}",
+                   cap_add=["NET_ADMIN"])
+    except Exception as e:
+        log.warning("no IPv6 address for %s, so its Android emulator will have no SIM: %s", runner.name, e)
+
+
+def kvm_works(dk, image: str) -> str:
+    """"" if a container can open /dev/kvm, else why not."""
+    try:
+        run_helper(dk, image, f"exec 3<>{KVM_DEVICE}", devices=[f"{KVM_DEVICE}:{KVM_DEVICE}:rwm"])
+        return ""
+    except Exception as e:
+        return str(e)[:300] or type(e).__name__
+
+
+def enable_kvm(dk, image: str) -> str:
+    """Make sure containers on this host can use KVM: "" or what is wrong. Docker Desktop's
+    Linux has the KVM module but doesn't load it, and forgets it at every restart. The module is
+    loaded by a short-lived helper from the image that needs it; the runners never get that right."""
+    if not kvm_works(dk, image):
+        return ""
+    try:
+        run_helper(dk, image, "modprobe kvm_intel 2>/dev/null || modprobe kvm_amd", cap_add=["SYS_MODULE"],
+                   volumes={"/lib/modules": {"bind": "/lib/modules", "mode": "ro"}})
+        log.info("loaded the KVM module on this host")
+    except Exception as e:
+        log.debug("loading the KVM module: %s", e)
+    return kvm_works(dk, image)
 
 
 def discard_start(dk: docker.DockerClient, start: RunnerStart) -> None:
@@ -1139,6 +1236,12 @@ def _clean_images(x) -> dict[str, float]:
             if isinstance(n, str) and IMAGE_NAME_RE.fullmatch(n)} if isinstance(x, dict) else {}
 
 
+def _clean_most(x) -> dict[str, int]:
+    """How many runners of an image may run at a time on a host, for images with such a limit."""
+    return {n: v for n, v in list(x.items())[:100] if isinstance(n, str) and IMAGE_NAME_RE.fullmatch(n)
+            and isinstance(v, int) and not isinstance(v, bool) and v > 0} if isinstance(x, dict) else {}
+
+
 def _num(v, top: float) -> float | None:
     ok = isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= top
     return round(float(v), 1) if ok else None
@@ -1171,6 +1274,7 @@ class RemoteHost:
         self.containers: list[dict] = []          # as last reported
         self.cache_volumes: set[str] = set()
         self.images: dict[str, float] = {}         # RUNNER_IMAGES built there -> when
+        self.image_max: dict[str, int] = {}        # image -> how many of its runners at a time
         self.info: dict = {}                       # image / proxy / gateway ready
         self.stats: dict = _clean_stats(None)      # memory, disk, temperature, ...
         self.refused_at = 0.0                      # last sync refused for its version
@@ -1342,6 +1446,7 @@ class Agents:
             h.last_seen, h.refused_at = now, 0.0
             h.containers, h.starting = containers, starting
             h.images = _clean_images(report.get("images"))
+            h.image_max = _clean_most(report.get("image_max"))
             h.stats = _clean_stats(report.get("stats"))
             h.cache_volumes = {v for v in (vols[:5000] if isinstance(vols, list) else []) if isinstance(v, str)}
             h.info = {k: report.get(k) is True for k in ("image", "proxy", "gateway")}
@@ -1426,13 +1531,18 @@ class Agents:
                 starting = {x["name"] for x in h.starting} | set(h.pending)
                 running = len({x["name"] for x in h.containers
                                if x["status"] in ("running", "created", "restarting")} - starting)
+                starts = self._starts(h, now)
+                used = [x["image"] for x in starts] + [x["image"] for x in h.containers if x["name"] not in starting
+                                                       and x["status"] in ("running", "created", "restarting")]
                 out.append({"id": hid, "local": LOCAL_AGENT and hid == HOST_NAME, "online": now - h.last_seen < AGENT_OFFLINE_SECONDS,
                             "last_seen": h.last_seen, "max_runners": c["max_runners"], "drain": c["drain"],
                             "running": running, "pending": len(starting),
                             "busy_slots": running + len(starting),
-                            "docker_ok": h.info.get("docker", True), "starting": self._starts(h, now),
+                            "docker_ok": h.info.get("docker", True), "starting": starts,
                             "failed": {k for k, t in h.failed.items() if now - t < START_FAILED_AVOID_SECONDS},
-                            "images": dict(sorted(h.images.items())), "image": h.info.get("image", False), "proxy": h.info.get("proxy", False),
+                            "images": dict(sorted(h.images.items())),
+                            "full_images": sorted(n for n, most in h.image_max.items() if used.count(n) >= most),
+                            "image": h.info.get("image", False), "proxy": h.info.get("proxy", False),
                             "gateway": h.info.get("gateway", False),
                             "outdated": now - h.refused_at < AGENT_OFFLINE_SECONDS or bool(
                                 h.stats["version"] and h.stats["version"] != SOFTWARE_VERSION),
@@ -1828,6 +1938,35 @@ class AgentState:
         self.restart = False                        # stop once the answer is delivered
         self.cpu_times: tuple[float, float] | None = None   # (busy, total) at the last report
         self.next_cleanup = self.last_ok + 3600     # automatic clean-up, if it is on
+        self.kvm = False                            # containers here can use KVM
+        self.kvm_next = 0.0                         # when to check that (again)
+
+    def kvm_ready(self, image: str) -> bool:
+        """Whether containers here can use KVM, as last checked. The check starts containers, so
+        it runs in its own thread; until it has worked, images that need KVM aren't offered."""
+        now = time.time()
+        if not self.kvm and now >= self.kvm_next and self.start_client:
+            self.kvm_next = now + KVM_RETRY_SECONDS
+            threading.Thread(target=self.check_kvm, args=(image,), name="kvm-check", daemon=True).start()
+        return self.kvm
+
+    def check_kvm(self, image: str) -> None:
+        dk = None
+        try:
+            dk = self.start_client()
+            problem = enable_kvm(dk, image)
+        except Exception as e:
+            problem = str(e)[:300] or type(e).__name__
+        finally:
+            if dk:
+                dk.close()
+        self.kvm = not problem
+        if problem:
+            log.warning("no KVM on this host, so %s isn't offered (checked again in %d minutes): %s",
+                        image, KVM_RETRY_SECONDS // 60, problem)
+        else:
+            log.info("KVM works on this host: offering %s", image)
+        self.wake.set()
 
     def reserve_slot(self, start: RunnerStart, listing) -> int:
         """Cache slot for a start. Other starts' slots are read before the containers are
@@ -2083,6 +2222,8 @@ def run_start(dk, sock_gid: int, start: RunnerStart, jit: str, limits: dict, sta
         log.error("could not start runner %s for %s while %s: %s", name, start.repo, start.stage, e)
         error = f"{start.stage}: {error}"
     if error:
+        if KVM_DEVICE in error:                     # gone since it was checked
+            state.kvm, state.kvm_next = False, 0.0
         start.cancelled = start.cancelled or "failed"
         state.unwanted[name] = time.time()
         discard_start(dk, start)
@@ -2197,8 +2338,9 @@ def look_at_docker(dk, state: AgentState, now: float) -> dict:
         views.append(v)
     state.progress = {c.name: state.progress[c.name] for c in containers if c.name in state.progress}
     proxy = cache_proxy(dk) if CACHE_PROXY else None
+    images, most = images_here(dk, state.kvm_ready)
     return {"containers": views, "cache_volumes": sorted(cache_volume_names(dk))[:5000], "image": image,
-            "images": images_here(dk), "proxy": proxy is not None, "gateway": bool(proxy and proxy["gateway"])}
+            "images": images, "image_max": most, "proxy": proxy is not None, "gateway": bool(proxy and proxy["gateway"])}
 
 
 def agent_step(dk, sock_gid: int, sync, state: AgentState, docker_version: str = "") -> bool:
@@ -2596,6 +2738,7 @@ class Dispatcher:
         download cache, then the one with the most free slots, then this machine. Hosts where
         a start for this repo just failed come last."""
         cands = [v for v in self.agents.views() if v["online"] and not v["drain"] and has_image(v, image) and v["docker_ok"]
+                 and image not in v["full_images"]
                  and not v["wrong_arch"] and v["max_runners"] > v["busy_slots"]]
         if not cands:
             return None

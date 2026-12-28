@@ -236,6 +236,16 @@ agent gets its key from the dispatcher through the `local-agent` volume and reac
   `ldr.skip-caches` lists caches not to mount, and each image other than the standard one has
   its own `android-sdk` volume, because that one starts as a copy of the image's files. The rules are
   the setting `image_rules`.
+- **What an image needs** (`ImageNeeds`): its labels can ask for `/dev/kvm` (`ldr.kvm`), more memory
+  and CPUs than the runner limits (`ldr.min-memory`, `ldr.min-cpus`), no route through the caching
+  proxy (`ldr.no-gateway`), and a limit per host (`ldr.max-runners`). The agent applies them, and
+  reports the last one, which `pick_host` keeps to. Jobs can't set them.
+- **KVM** (`enable_kvm`): the agent reports an image with `ldr.kvm` only once a test container could open
+  `/dev/kvm`. If that fails, a short-lived helper with only `SYS_MODULE` loads the host's
+  KVM module, and it tests again, every 10 minutes until it works. Docker Desktop forgets the module
+  when it restarts; so does the agent, which then checks again. The entrypoint opens the device up for the
+  `runner` user, in that container only. Such a runner also gets a private IPv6 address
+  (`connect_emulator_modem`): without one the emulator can't reach its simulated modem, and Android has no SIM.
 - **Starting** (`spawn`): the dispatcher checks the repo is private and registers the
   JIT runner, then queues a start command for that host. The agent runs `start_runner`, so
   cache slots, the caching proxy and the gateway are resolved on the host that runs the runner.
