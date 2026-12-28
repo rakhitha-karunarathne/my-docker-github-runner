@@ -42,8 +42,8 @@ A command in the `android-emulator` image:
 start-emulator [29|34|35|36] [extra emulator options]
 ```
 
-It boots the virtual device without a window, waits until Android is up (usually 1 to 2 minutes), turns
-animations off and unlocks the screen. The emulator then stays up for the job's next steps and stops with the
+It boots the virtual device without a window, waits until Android and its home screen are up (usually 1 to 2
+minutes), turns off animations and the "isn't responding" dialogs, and unlocks the screen. The emulator then stays up for the job's next steps and stops with the
 job. If it can't boot, the step fails and prints the end of the log. The whole log is
 `$RUNNER_TEMP/emulator-<api>.log`. `EMULATOR_BOOT_SECONDS` changes the time limit (600).
 
