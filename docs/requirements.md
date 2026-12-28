@@ -38,6 +38,7 @@ never be able to run code on the machine.
 | R-RUN-8 | Optional per-runner memory and CPU limits (R-SET-1). |
 
 | R-RUN-10 | A job can use another runner image, chosen by a job type label in `runs-on` or by a rule for its repo. A repo with neither gets the standard image, labels and caches, unchanged. Images are defined in this project, never in a job repo, and an agent starts only images from its own list. |
+| R-RUN-11 | Jobs can test on an Android emulator (`android-emulator`), on hosts where KVM works. Only runners of an image that asks for it get `/dev/kvm`, and a host runs one of them at a time. |
 | R-RUN-9 | Several independent dispatchers can serve the same repos without a connection between them. Each can leave a queued job to the others for a configurable time, except jobs with configurable labels. |
 
 ### Docker hosts

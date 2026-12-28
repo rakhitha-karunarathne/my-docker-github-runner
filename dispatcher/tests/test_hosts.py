@@ -446,7 +446,7 @@ class RunnerImages(TempAgents):
                 self.assertIn("no image", s.results.pop()["error"])
             D.run_agent_command(dk, 0, dict(SlowStarts.CMD, image="backend"), s)
             finish_starts(s)
-            self.assertEqual(D.images_here(dk), {"backend": 1798192800.0})
+            self.assertEqual(D.images_here(dk), ({"backend": 1798192800.0}, {}))
         self.assertEqual(dk.containers.create.call_args.args, ("gh-runner-backend:latest",))
         vols = dk.containers.create.call_args.kwargs["volumes"]
         self.assertIn(D.cache_volume("o/r", "gradle", 0), vols)
@@ -459,6 +459,118 @@ class RunnerImages(TempAgents):
         vols = dk.containers.create.call_args.kwargs["volumes"]
         self.assertIn(D.cache_volume("o/r", "android-sdk-android", 0), vols)
         self.assertNotIn(D.cache_volume("o/r", "android-sdk", 0), vols)
+
+    def test_image_with_its_own_limit_per_host(self):
+        self.agents.sync("big", {"image": True, "images": {"emu": 5, "frontend": 5}, "image_max": {"emu": 1, "Bad Name": 1, "x": "1"}})
+        a, b, c = self.jobs("emu", "emu", "frontend")
+        self.assertEqual(self.starts().count(("big", "emu")), 1)             # one start under way is enough
+        self.assertEqual((a["phase"], b["phase"], c["phase"]), ("runner starting", "waiting for free slot", "runner starting"))
+        # also once it runs, and free again when it is gone
+        self.agents.hosts["big"].pending.clear()
+        for containers, host in [([dict(view(), image="emu")], None), ([dict(view(), image="frontend")], "big"),
+                                 ([dict(view(status="exited"), image="emu")], "big")]:
+            self.agents.sync("big", {"image": True, "images": {"emu": 5}, "image_max": {"emu": 1}, "containers": containers})
+            self.assertEqual(self.d.pick_host("o/r", "emu"), host, containers)
+
+    KVM_LABELS = {D.KVM_LABEL: "true", D.MIN_MEMORY_LABEL: "8g", D.MIN_CPUS_LABEL: "4", D.MAX_RUNNERS_LABEL: "1",
+                  D.NO_GATEWAY_LABEL: "true", D.SKIP_CACHES_LABEL: "android-sdk"}
+
+    def start_emulator_runner(self, labels, **limits):
+        dk = agent_dk()
+        dk.images.get.return_value = mock.Mock(labels=labels)
+        dk.containers.create.return_value.wait.return_value = {"StatusCode": 0}
+        proxy = {"url": "http://p:3128", "ip": "172.17.0.9", "image": "p", "gateway": True}
+        with mock.patch.object(D, "cache_proxy", return_value=proxy), mock.patch.object(D.os, "cpu_count", return_value=8), \
+                mock.patch.object(D, "route_via_gateway") as route:
+            D.start_runner(dk, 0, "o", "o/r", "ldr-r-1", "11", "JIT", limits, D.RunnerStart("ldr-r-1", "o", "o/r", "11", "emu"))
+        self.creates = dk.containers.create.call_args_list
+        return self.creates[0].kwargs, route
+
+    def test_only_an_image_that_needs_kvm_gets_it(self):
+        kw, route = self.start_emulator_runner(self.KVM_LABELS, mem_limit="4g", nano_cpus=2 * 10 ** 9)
+        self.assertEqual(kw["devices"], ["/dev/kvm:/dev/kvm:rwm"])
+        self.assertEqual((kw["mem_limit"], kw["nano_cpus"]), ("8g", 4 * 10 ** 9))
+        self.assertIn("LDR_PROXY", kw["environment"])
+        self.assertNotIn("LDR_GATEWAY", kw["environment"])
+        route.assert_not_called()
+        self.assertNotIn("privileged", kw)
+        self.assertNotIn("cap_add", kw)
+        helper, = self.creates[1:]                        # gives the emulator's modem its IPv6 address
+        self.assertEqual(helper.kwargs["cap_add"], ["NET_ADMIN"])
+        self.assertTrue(helper.kwargs["network_mode"].startswith("container:"))
+        kw, route = self.start_emulator_runner({}, mem_limit="4g")
+        self.assertNotIn("devices", kw)
+        self.assertEqual(len(self.creates), 1)
+        self.assertEqual(kw["mem_limit"], "4g")
+        route.assert_called_once()
+
+    def test_limits_are_only_ever_raised(self):
+        needs = D.ImageNeeds(self.KVM_LABELS)
+        with mock.patch.object(D.os, "cpu_count", return_value=2):
+            self.assertEqual(needs.raise_limits({"mem_limit": "16g", "nano_cpus": 10 ** 9}), {"mem_limit": "16g", "nano_cpus": 2 * 10 ** 9})
+        self.assertEqual(needs.raise_limits({}), {})                         # no limit stays no limit
+        odd = D.ImageNeeds({D.MIN_MEMORY_LABEL: "lots", D.MIN_CPUS_LABEL: "x", D.MAX_RUNNERS_LABEL: "-1", D.KVM_LABEL: "no"})
+        self.assertEqual((odd.raise_limits({"mem_limit": "1g", "nano_cpus": 5}), odd.max_runners, odd.kvm),
+                         ({"mem_limit": "1g", "nano_cpus": 5}, 0, False))
+
+    def test_image_that_needs_kvm_is_offered_only_where_it_works(self):
+        dk = agent_dk()
+        dk.images.get.return_value = mock.Mock(labels=self.KVM_LABELS, attrs={"Created": "2026-12-25T10:00:00.1Z"})
+        with mock.patch.object(D, "RUNNER_IMAGES", ["emu"]):
+            self.assertEqual(D.images_here(dk, lambda ref: False), ({}, {}))
+            self.assertEqual(D.images_here(dk, lambda ref: True), ({"emu": 1798192800.0}, {"emu": 1}))
+
+    def test_agent_loads_the_kvm_module_once(self):
+        loaded, runs, made = [], [], []
+
+        def create(image, entrypoint, **kw):
+            runs.append(kw)
+            c = mock.Mock()
+            c.wait.return_value = {"StatusCode": 0}
+            made.append(c)
+            if "modprobe" in entrypoint[-1]:
+                loaded.append(kw["cap_add"])
+            elif not loaded:
+                c.start.side_effect = RuntimeError("no such file: /dev/kvm")
+            return c
+        s, dk = D.AgentState(), mock.Mock()
+        dk.containers.create.side_effect = create
+        s.start_client = lambda: dk
+        s.kvm_ready("emu")                                # checks in the background
+        for _ in range(500):
+            if s.kvm:
+                break
+            time.sleep(0.01)
+        self.assertTrue(s.kvm_ready("emu"))
+        self.assertEqual((loaded, len(runs)), ([["SYS_MODULE"]], 3))
+        self.assertFalse([kw for kw in runs if kw.get("privileged")])
+        for c in made:
+            c.remove.assert_called_once()                 # also the one that couldn't start
+
+    def test_host_without_kvm_is_checked_again_later(self):
+        s, dk = D.AgentState(), mock.Mock()
+        dk.containers.create.return_value.wait.return_value = {"StatusCode": 1}
+        dk.containers.create.return_value.logs.return_value = b"Permission denied"
+        s.start_client = lambda: dk
+        with self.assertLogs(D.log, "WARNING"):
+            s.check_kvm("emu")
+        s.kvm_next = time.time() + 50
+        with mock.patch.object(D.threading, "Thread") as th:
+            self.assertFalse(s.kvm_ready("emu"))
+            th.assert_not_called()
+            s.kvm_next = 0
+            s.kvm_ready("emu")
+            th.assert_called_once()
+
+    def test_failed_start_without_kvm_checks_it_again(self):
+        s, dk = D.AgentState(), agent_dk()
+        s.kvm, s.kvm_next = True, time.time() + 500
+        dk.images.get.return_value = mock.Mock(labels=self.KVM_LABELS)
+        dk.containers.create.return_value.start.side_effect = RuntimeError('error gathering device information "/dev/kvm"')
+        with mock.patch.object(D, "RUNNER_IMAGES", ["emu"]):
+            D.run_agent_command(dk, 0, dict(SlowStarts.CMD, image="emu"), s)
+            finish_starts(s)
+        self.assertEqual((s.kvm, s.kvm_next), (False, 0.0))
 
     def test_bad_runner_images_setting(self):
         with mock.patch.object(D, "RUNNER_IMAGES", ["ok", "no/pe", "x64"]):

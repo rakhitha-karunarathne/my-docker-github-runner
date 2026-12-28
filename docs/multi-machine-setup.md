@@ -262,8 +262,8 @@ x64 Windows setup next to a cluster of ARM64 boards:
 | `RUNNER_LABELS` | `self-hosted,linux,x64,local-docker` | `self-hosted,linux,arm64,local-docker` |
 | `RUNNER_NAME_PREFIX`, `CACHE_VOLUME_PREFIX` | `ldr` | `opi` |
 | `CLAIM_DELAY_SECONDS` | `120` | `0` |
-| `CLAIM_NOW_LABELS` | `x64,android` | |
-| `RUNNER_IMAGES` | `frontend,backend,android` | `frontend,backend` |
+| `CLAIM_NOW_LABELS` | `x64,android,android-emulator` | |
+| `RUNNER_IMAGES` | `frontend,backend,android,android-emulator` | `frontend,backend` |
 
 ```yaml
 jobs:
@@ -275,6 +275,9 @@ jobs:
 
 - **Runner images:** a job type that only one side has an image for runs only there. Repo rules are
   per dispatcher, so add a repo's rule in both dashboards, or the other side uses its own choice.
+- **`RUNNER_IMAGES` is per host**, also between the hosts of one dispatcher. To run a job type on one
+  host only, list its image only there. For example, only a host with a fast enough processor lists
+  `android-emulator`. While that host is full or offline, those jobs wait.
 - **Different prefixes, always.** Each dispatcher deletes idle runners that carry its prefix and
   that it doesn't know. So neither prefix may be the other one plus `-` and more
   (not `ldr` and `ldr-arm`). All hosts of one dispatcher share its prefix.
