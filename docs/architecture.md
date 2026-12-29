@@ -224,8 +224,9 @@ agent gets its key from the dispatcher through the `local-agent` volume and reac
 
 - **Choosing a host** (`Dispatcher.pick_host`): any host with a free slot (its limit in
   `agents.json`, minus running and starting runners), skipping offline and drained hosts,
-  and those without a runner image or with a processor that contradicts `RUNNER_LABELS`. Only hosts
-  that have the job's image count. The least loaded one (share of its slots in use) comes first;
+  and those with a processor that contradicts `RUNNER_LABELS`. Only hosts
+  that have the job's image count, and the standard image is optional: a host with only others takes
+  only their jobs. The least loaded one (share of its slots in use) comes first;
   between equally loaded ones, a host holding the repo's cache volumes, then the one with the most free slots.
 - **Runner images** (`image_for`): a label in `runs-on` that is the name of an image on some host,
   or in a rule for the repo, is the job's type. The image is the first of: the repo's rule for that type,

@@ -343,7 +343,10 @@ jobs:
   `START_MAX_SECONDS`.
 - **"Docker doesn't answer"** for a host: Docker is there but too busy, usually with large
   images or new cache volumes. The host gets jobs again by itself. If it stays, restart Docker.
-- **"no runner image"** for a host: build it there with `deploy.cmd`.
+- **"no runner image"** for a host: it has neither the standard image nor one of its `RUNNER_IMAGES`.
+  Build them there with `deploy.cmd`.
+- **"only ... jobs"** next to a host's state: the standard image is missing there, so it only takes jobs
+  for the images named. If you didn't intend that, run `deploy.cmd` there.
 - **"runs another version of this software"** for a host: see "Only the dispatcher, without
   stopping jobs" in [Updating](#3-updating).
 - **Jobs can't resolve `host.docker.internal`** (Testcontainers: "Could not connect to Ryuk"):
