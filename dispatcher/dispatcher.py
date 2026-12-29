@@ -691,6 +691,17 @@ def image_ref(name: str) -> str:
     return f"{RUNNER_IMAGES_PREFIX}{name}:latest" if name else RUNNER_IMAGE
 
 
+def own_images(dk) -> dict:
+    """This system's runner images that are on this host: name -> image, "" for the standard one."""
+    out = {}
+    for name in ["", *RUNNER_IMAGES]:
+        try:
+            out[name] = dk.images.get(image_ref(name))
+        except docker.errors.ImageNotFound:
+            pass
+    return out
+
+
 class ImageNeeds:
     """What an image's labels ask for its runners. The images are built on this host from its
     own images/ folder, so a job can't set these."""
@@ -2086,8 +2097,8 @@ def agent_cleanup(dk, hours) -> tuple[int, dict]:
         return 400, {"message": "Hours must be a whole number from 1 to 8760."}
     if our_containers(dk, all_=False):
         return 409, {"message": "Jobs are running on this host. Drain it and wait for them to finish first."}
-    if KEEP_LABEL not in (dk.images.get(RUNNER_IMAGE).labels or {}):
-        return 409, {"message": "The runner image was built by an older version, so a clean-up could delete it. "
+    if any(KEEP_LABEL not in (i.labels or {}) for i in own_images(dk).values()):
+        return 409, {"message": "A runner image was built by an older version, so a clean-up could delete it. "
                                 "Deploy this host again first."}
     age = {"until": f"{hours}h"}
     images = dk.images.prune(filters=dict(age, dangling=False, **{"label!": KEEP_LABEL}))
@@ -2328,7 +2339,7 @@ def look_at_docker(dk, state: AgentState, now: float) -> dict:
     try:
         dk.images.get(RUNNER_IMAGE)
         image = True
-    except Exception:
+    except docker.errors.ImageNotFound:     # other errors: Docker is busy, which says nothing about the image
         image = False
     views = []
     for c in containers:
@@ -2467,11 +2478,12 @@ def run_agent() -> int:
     # Short, so a busy Docker can't keep the agent from reporting; slow work has its own clients.
     dk = docker.from_env(timeout=10)
     sock_gid = os.stat(DOCKER_SOCK).st_gid
-    try:
-        dk.images.get(RUNNER_IMAGE)
-    except docker.errors.ImageNotFound:
+    have = own_images(dk)
+    if not have:
         log.critical("runner image %s not found; run: docker compose build runner-image", RUNNER_IMAGE)
         return 1
+    if "" not in have:
+        log.warning("no standard runner image (%s): this host only takes jobs for %s", RUNNER_IMAGE, ", ".join(have))
     stop = threading.Event()
     state = AgentState()
     state.start_client = lambda: docker.from_env(timeout=START_MAX_SECONDS + 60)
@@ -2720,8 +2732,9 @@ class Dispatcher:
             if host is None:
                 waiting += 1
                 j["phase"] = "waiting for free slot"
-                if image and not any(v["online"] and has_image(v, image) for v in self.agents.views()):
-                    j["phase"] = f"no online host has the {image} image"
+                online = [v for v in self.agents.views() if v["online"]]
+                if (image or online) and not any(has_image(v, image) for v in online):
+                    j["phase"] = f"no online host has the {image or 'standard'} image"
             elif self.spawn(gh, full, host, j["type"], image):
                 spawned += 1
             else:

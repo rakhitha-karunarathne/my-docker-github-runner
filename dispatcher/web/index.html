@@ -424,13 +424,14 @@ function render() {
   const warn = data.warn || {};
   const diskPct = h => h.stats && h.stats.disk_total ? h.stats.disk_used / h.stats.disk_total * 100 : null;
   const diskHigh = h => diskPct(h) !== null && diskPct(h) >= (warn.disk_percent || 85);
+  const otherImages = h => Object.keys(h.images || {});   // besides the standard one, which a host can do without
   const hot = h => h.stats && h.stats.temp_c != null && h.stats.temp_c >= (warn.temp_c || 80);
   if (data.generated_at && !hosts.length) alerts.push("There are no Docker hosts, so no job can run. Add one below.");
   hosts.filter(h => h.online).forEach(h => {
     if (diskHigh(h)) alerts.push(`Host ${h.id}: its Docker disk is ${Math.round(diskPct(h))}% full.`);
     if (hot(h)) alerts.push(`Host ${h.id} is hot: ${Math.round(h.stats.temp_c)} °C.`);
     if (h.docker_ok === false) alerts.push(`Host ${h.id}: Docker doesn't answer, probably because it is busy. It gets no new jobs for now.`);
-    if (!h.image) alerts.push(`Host ${h.id} has no runner image, so it gets no jobs. Deploy it again.`);
+    if (!h.image && !otherImages(h).length) alerts.push(`Host ${h.id} has no runner image, so it gets no jobs. Deploy it again.`);
     if (h.wrong_arch) alerts.push(`Host ${h.id} (${h.stats.arch}) doesn't match RUNNER_LABELS (${(data.labels || []).join(", ")}), so it gets no jobs.`);
     if (h.outdated) alerts.push(`Host ${h.id} runs another version of this software. Update it.`);
   });
@@ -515,10 +516,10 @@ function render() {
         const st = h.online && h.stats || {};
         const state = !h.online ? (h.outdated ? '<span class="pill p-bad">needs update</span>' : h.last_seen ? '<span class="pill p-bad">offline</span>' : '<span class="pill p-gray">not connected yet</span>')
           : h.drain ? '<span class="pill p-queue">draining</span>'
-          : !h.image ? '<span class="pill p-bad">no runner image</span>'
+          : !h.image && !otherImages(h).length ? '<span class="pill p-bad">no runner image</span>'
           : h.wrong_arch ? '<span class="pill p-bad">wrong processor</span>'
           : h.outdated ? '<span class="pill p-queue">needs update</span>'
-          : '<span class="pill p-ok">online</span>';
+          : '<span class="pill p-ok">online</span>' + (h.image ? "" : ` <span class="muted" title="It has no standard runner image">only ${esc(otherImages(h).join(", "))} jobs</span>`);
         const proxy = !h.online ? "–" : h.proxy
           ? `<a href="/cache?host=${encodeURIComponent(h.id)}" title="Cache of ${esc(h.id)}">${h.gateway ? "on, gateway" : "on"}</a>`
           : '<span class="muted">off</span>';

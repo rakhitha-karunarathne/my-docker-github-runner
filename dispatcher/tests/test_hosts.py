@@ -437,6 +437,49 @@ class RunnerImages(TempAgents):
         self.assertEqual(D.update_settings("alice", {"image_rules": None})[0], 200)
         self.assertEqual(D.setting("image_rules"), [])
 
+    def test_host_without_the_standard_image_takes_only_jobs_for_its_others(self):
+        self.agents.started_at = 0                      # long ago: hosts had time to connect
+        self.agents.sync("big", {"image": False, "images": {"android": 5}})
+        self.agents.hosts["pi"].last_seen = 0
+        plain, android = self.jobs("", "android")
+        self.assertEqual((plain["phase"], android["phase"]), ("no online host has the standard image", "runner starting"))
+        self.agents.hosts["big"].last_seen = 0
+        self.assertEqual(self.jobs("")[0]["phase"], "waiting for free slot")      # every host is offline
+
+    def test_agent_runs_without_the_standard_image_if_it_has_another(self):
+        here = {"gh-runner-android:latest"}
+        dk = agent_dk()
+
+        def get(ref):
+            if ref not in here:
+                raise D.docker.errors.ImageNotFound(ref)
+            return mock.Mock(labels={}, attrs={"Created": "2026-12-25T10:00:00Z"})
+        dk.images.get.side_effect = get
+        folder = Path(self.tmp.name)
+        for f in ("agent.key", "dispatcher.crt"):
+            (folder / f).write_text("x", encoding="ascii")
+
+        class Started(Exception):
+            pass
+        with mock.patch.object(D, "RUNNER_IMAGES", ["backend", "android"]), \
+             mock.patch.multiple(D, DISPATCHER_URL="https://d:8443", HOST_NAME="amd", AGENT_KEY_FILE=folder / "agent.key",
+                                 AGENT_CERT_FILE=folder / "dispatcher.crt", cert_fingerprint=lambda pem: "f"), \
+             mock.patch.object(D.docker, "from_env", return_value=dk), mock.patch.object(D.os, "stat"), \
+             mock.patch.object(D, "AgentState", side_effect=Started):
+            self.assertEqual(list(D.own_images(dk)), ["android"])
+            with self.assertRaises(Started):            # past the check of the images
+                D.run_agent()
+            here.clear()
+            self.assertEqual(D.run_agent(), 1)
+
+    def test_a_busy_docker_is_not_a_missing_image(self):
+        dk = agent_dk()
+        dk.images.get.side_effect = D.docker.errors.ImageNotFound("x")
+        self.assertFalse(D.look_at_docker(dk, D.AgentState(), time.time())["image"])
+        dk.images.get.side_effect = OSError("timed out")
+        with self.assertRaises(OSError):                # agent_step then reports what was last seen
+            D.look_at_docker(dk, D.AgentState(), time.time())
+
     def test_agent_uses_only_its_own_images(self):
         s, dk = D.AgentState(), agent_dk()
         dk.images.get.return_value = mock.Mock(labels={D.SKIP_CACHES_LABEL: "android-sdk"}, attrs={"Created": "2026-12-25T10:00:00.1Z"})
@@ -1363,6 +1406,19 @@ class AgentActions(unittest.TestCase):
         self.s.dk = agent_dk([container()])
         self.assertEqual(self.act("cleanup", older_than_hours=1)[0], 409)
         self.s.dk.images.prune.assert_not_called()
+
+    def test_cleanup_without_the_standard_image_checks_the_others(self):
+        labels = {D.KEEP_LABEL: "true"}
+
+        def get(ref):
+            if ref == D.RUNNER_IMAGE:
+                raise D.docker.errors.ImageNotFound(ref)
+            return mock.Mock(labels=labels)
+        self.s.dk.images.get.side_effect = get
+        with mock.patch.object(D, "RUNNER_IMAGES", ["android"]):
+            self.assertEqual(self.act("cleanup", older_than_hours=1)[0], 200)
+            labels.clear()
+            self.assertEqual(self.act("cleanup", older_than_hours=1)[0], 409)
 
     def test_docker_errors_are_reported(self):
         self.s.dk.images.prune.side_effect = RuntimeError("daemon busy")

@@ -297,7 +297,7 @@ Owners can change these in the dashboard (**settings**) without a restart:
 The **Docker hosts** table shows every machine that runs jobs, this one included: whether it
 is online, its runners, CPU load, memory, Docker disk use, temperature (where the system
 reports it) and caching proxy. The dashboard warns when a host is offline, needs an update,
-has a Docker that doesn't answer, has no runner image, has a processor that doesn't fit `RUNNER_LABELS`, is hotter than
+has a Docker that doesn't answer, has no runner image at all, has a processor that doesn't fit `RUNNER_LABELS`, is hotter than
 `TEMP_WARN_CELSIUS` (80), or has a Docker disk fuller than `DISK_WARN_PERCENT` (85).
 
 The **Runner containers** table shows how far each runner is: the stage of a start and how long
@@ -429,6 +429,10 @@ should get, and write the Dockerfile if the repo is worth its own image.
 - A job only goes to hosts that have its image. If no online host has it, the dashboard shows
   **no online host has the ... image**, and the job waits. A label that nothing has an image for
   shows **no image for its labels**.
+- A host can do without the standard image if it has another one. It then takes only jobs for the
+  images it has, and the dashboard shows, for example, **only android jobs** next to its state. The deploy
+  scripts always build the standard image, because the others build on it. To keep a host to its
+  others, remove it there after each deploy: `docker rmi gh-runner:latest`.
 - A job may have only one job type label.
 - If a repo has its own image for jobs without a type, give either all of its jobs a type or none.
   GitHub can hand a job without a type to a free runner of any type.
