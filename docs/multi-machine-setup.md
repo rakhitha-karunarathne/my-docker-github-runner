@@ -193,6 +193,10 @@ A complete example for a cluster of ARM64 boards is in
   through a shared folder instead: `update-dell.cmd` on the laptop copies the committed
   code to `\\192.168.1.77\git-hub-runner-workspace\my-docker-github-runner` (or the
   folder given as its argument), keeping that host's `.env` and `secrets\`.
+- **SSH from the laptop to the Dell (optional):** with the OpenSSH server running on the
+  Dell, run `scripts\setup-ssh-key.ps1 -User <account on the Dell>` on the laptop (add
+  `-Address` if the Dell isn't `192.168.1.77`). It asks for the Windows password once,
+  then `ssh dell` logs in with a key.
 - **The laptop:** pause new jobs as before deploying. While the dispatcher restarts,
   runners on the Dell keep going; they are stopped only if the dispatcher stays away
   longer than 300 s.
